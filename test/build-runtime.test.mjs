@@ -23,6 +23,7 @@ test("the release builds a pinned FFmpeg audio-only transcoder", async () => {
   assert.match(build, /FFMPEG_COMMIT="db69d06eeeab4f46da15030a80d539efb4503ca8"/u);
   assert.match(build, /--disable-network/u);
   assert.match(build, /--enable-decoder=.*amrnb.*amrwb.*mp3/u);
+  assert.match(build, /--enable-decoder=.*adpcm_ima_wav.*adpcm_ms.*pcm_u8.*pcm_s16le.*pcm_alaw.*pcm_mulaw/u);
   assert.match(build, /audio-transcoder\.wasm/u);
   assert.doesNotMatch(build, /--enable-libx264|--enable-gpl/u);
 });

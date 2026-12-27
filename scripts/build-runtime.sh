@@ -7,9 +7,9 @@ OUTPUT_ROOT="$PROJECT_ROOT/public/runtime"
 MINIJVM_REPOSITORY="${MINIJVM_REPOSITORY:-https://github.com/retrom-project/miniJVM.git}"
 MINIJVM_COMMIT="${MINIJVM_COMMIT:-d4225dd17f27a0a1475aaf4db4de6cd6814bdba5}"
 FREEJ2ME_REPOSITORY="${FREEJ2ME_REPOSITORY:-https://github.com/retrom-project/freej2meOnMinijvm.git}"
-FREEJ2ME_COMMIT="${FREEJ2ME_COMMIT:-b21218731a57ae0a57df21f3c76a01c6486477f2}"
+FREEJ2ME_COMMIT="${FREEJ2ME_COMMIT:-b453b1a60717c821db7e35bf96b4f8a45a5b16b5}"
 FREEJ2ME_PLUS_REPOSITORY="${FREEJ2ME_PLUS_REPOSITORY:-https://github.com/retrom-project/freej2me-plus.git}"
-FREEJ2ME_PLUS_COMMIT="${FREEJ2ME_PLUS_COMMIT:-3bbee36b3942c08de65e9e3fe2795156aab0a41b}"
+FREEJ2ME_PLUS_COMMIT="${FREEJ2ME_PLUS_COMMIT:-80b03a30eb05d8f5f2a1f36968b78d8fe9745afe}"
 TINYSOUNDFONT_REPOSITORY="https://github.com/schellingb/TinySoundFont.git"
 TINYSOUNDFONT_COMMIT="853a0a171759f1ddba0de1442133a75912bbeffa"
 FFMPEG_REPOSITORY="https://github.com/FFmpeg/FFmpeg.git"
@@ -197,6 +197,10 @@ java -Djava.awt.headless=true -cp /build/classes/fontgen GenerateSupplementFont 
   "$APP/src/main/resource/12txt.fnt" \
   "$MINI/extlib/xgui/src/main/resource/res/NotoEmoji+NotoSansCJKSC-Regular.ttf" \
   /build/classes/freej2me/12txt_ext.bin
+java -Djava.awt.headless=true -cp /build/classes/fontgen GenerateSupplementFont \
+  --standalone 16 13 15 5 14.5 \
+  "$MINI/extlib/xgui/src/main/resource/res/NotoEmoji+NotoSansCJKSC-Regular.ttf" \
+  /build/classes/freej2me/16txt.bin
 mkdir -p /build/classes/freej2me/lib
 cp "$DIST/lib/freej2me-plus.jar" /build/classes/freej2me/lib/freej2me.jar
 jar cf "$DIST/lib/freej2meonminijvm.jar" -C /build/classes/freej2me .
@@ -333,7 +337,7 @@ emconfigure ./configure \
   --enable-avcodec --enable-avformat --enable-avutil --enable-swresample \
   --enable-demuxer=aac,amr,mp3,mov,wav \
   --enable-parser=aac,aac_latm,amr,mpegaudio \
-  --enable-decoder=aac,aac_fixed,aac_latm,amrnb,amrwb,mp3,mp3float \
+  --enable-decoder=aac,aac_fixed,aac_latm,amrnb,amrwb,mp3,mp3float,adpcm_ima_wav,adpcm_ms,adpcm_yamaha,pcm_u8,pcm_s8,pcm_s16le,pcm_s16be,pcm_alaw,pcm_mulaw \
   --enable-small --extra-cflags=-O3
 emmake make -j"$(nproc)"
 emmake make install
