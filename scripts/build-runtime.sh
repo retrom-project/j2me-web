@@ -191,6 +191,12 @@ javac -source 8 -target 8 -encoding UTF-8 \
   -d /build/classes/freej2me @/build/classes/freej2me/sources.txt
 source /project/scripts/adapter-resources.sh
 copy_adapter_resources "$APP/src/main/resource" /build/classes/freej2me
+mkdir -p /build/classes/fontgen
+javac -source 8 -target 8 -encoding UTF-8 -d /build/classes/fontgen /project/scripts/GenerateSupplementFont.java
+java -Djava.awt.headless=true -cp /build/classes/fontgen GenerateSupplementFont \
+  "$APP/src/main/resource/12txt.fnt" \
+  "$MINI/extlib/xgui/src/main/resource/res/NotoEmoji+NotoSansCJKSC-Regular.ttf" \
+  /build/classes/freej2me/12txt_ext.bin
 mkdir -p /build/classes/freej2me/lib
 cp "$DIST/lib/freej2me-plus.jar" /build/classes/freej2me/lib/freej2me.jar
 jar cf "$DIST/lib/freej2meonminijvm.jar" -C /build/classes/freej2me .
@@ -283,7 +289,8 @@ mapfile -t gui_sources < <(find desktop/glfw_gui/c -type f -name "*.c" ! -path "
 bash minijvm/test/native/run-zip-test.sh
 bash minijvm/test/native/run-lock-test.sh
 bash minijvm/test/native/run-io-test.sh
-bash minijvm/test/native/run-vm-test.sh /build/dist/lib /build/classes/vm-tests:/build/classes/freej2me-tests
+bash minijvm/test/native/run-vm-test.sh /build/dist/lib /build/classes/vm-tests:/build/classes/freej2me-tests \
+  com.ebsee.emu.GraphicsClipAndFontTest:GRAPHICS_CLIP_AND_FONT_VERIFIED
 
 cc -std=c11 -O2 -Wall -Wextra -Werror desktop/glfw_gui/test/pixel_buffer_test.c -lm -o /build/pixel-buffer-test
 /build/pixel-buffer-test
