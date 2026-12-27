@@ -31,10 +31,14 @@ export class LcdPresenter {
       if (!output) return false;
       if (s.scalingMode === "SCALE2X") {
         const logical = s.staging.getContext("2d");
+        if (!logical) return false;
         const input = logical.getImageData(0, 0, viewport.width, viewport.height);
         const scaledWidth = viewport.width * 2;
         const scaledHeight = viewport.height * 2;
-        if (!s.scaledImage || s.scaledImage.data.byteLength !== scaledWidth * scaledHeight * 4) {
+        if (!s.scaledImage ||
+          (s.scaledImage.width !== undefined && s.scaledImage.width !== scaledWidth) ||
+          (s.scaledImage.height !== undefined && s.scaledImage.height !== scaledHeight) ||
+          s.scaledImage.data.byteLength !== scaledWidth * scaledHeight * 4) {
           s.scaledImage = output.createImageData(scaledWidth, scaledHeight);
         }
         scale2xPixels(

@@ -214,7 +214,7 @@ test("rmsMetadataSignature distinguishes same-millisecond same-size inode replac
   assert.notEqual(first, replaced);
 });
 
-async function createMountFixture({ jarBytes = Uint8Array.of(0x50, 0x4b, 0x03, 0x04), viewport = { width: 2, height: 2 } } = {}) {
+async function createMountFixture({ jarBytes = Uint8Array.of(0x50, 0x4b, 0x03, 0x04), viewport = { width: 2, height: 2 }, maxTimeoutMs = 5 } = {}) {
   const jarDigest = await sha256Hex(jarBytes);
   let nowMs = 1000;
   let nextRafId = 1;
@@ -280,13 +280,24 @@ async function createMountFixture({ jarBytes = Uint8Array.of(0x50, 0x4b, 0x03, 0
     return element;
   };
 
+  const docListeners = new Map();
   const document = {
     baseURI: "https://runtime.example/",
     defaultView: null,
     hidden: false,
     hasFocus: () => true,
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(type, fn) {
+      let set = docListeners.get(type);
+      if (!set) { set = new Set(); docListeners.set(type, set); }
+      set.add(fn);
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(event) {
+      for (const fn of [...(docListeners.get(event.type) ?? [])]) fn(event);
+      return true;
+    },
     createElement(tag) {
       const el = makeElement(tag);
       el.ownerDocument = document;
@@ -304,7 +315,7 @@ async function createMountFixture({ jarBytes = Uint8Array.of(0x50, 0x4b, 0x03, 0
     MouseEvent: class extends Event { constructor(type, init = {}) { super(type, init); Object.assign(this, init); } },
     navigator: { getGamepads: () => [] },
     performance: { now: () => nowMs },
-    setTimeout: (fn, ms) => globalThis.setTimeout(fn, Math.min(ms, 5)),
+    setTimeout: (fn, ms) => globalThis.setTimeout(fn, Math.min(ms, maxTimeoutMs)),
     clearTimeout: (id) => globalThis.clearTimeout(id),
     requestAnimationFrame(cb) {
       const id = nextRafId++;
@@ -587,6 +598,216 @@ test("mirror captures frames rendered before HOST_BRIDGE_READY so staging is pop
     await runtime.pause();
     const shot = await (await runtime.screenshot()).text();
     assert.equal(shot, "startup-frame-1");
+  } finally {
+    await runtime.exit().catch(() => undefined);
+  }
+});
+
+test("pause cancels mirror rAF and resume reschedules mirror strictly after module.resumeMainLoop", async () => {
+  const fixture = await createMountFixture();
+  let coreFrame = 1;
+  let pauseState = 0;
+  let emLoopRafId = 0;
+  let emLoopPendingTag = "initial-frame";
+  const emLoop = () => {
+    emLoopRafId = 0;
+    if (emLoopPendingTag) {
+      fixture.setSourceTag(emLoopPendingTag);
+      emLoopPendingTag = null;
+      coreFrame += 1;
+    }
+    emLoopRafId = fixture.frameWindow.requestAnimationFrame(emLoop);
+  };
+  const runtime = createRuntime(fixture.config, {
+    frameWindow: fixture.frameWindow,
+    moduleFactory: async (options) => {
+      options.canvas.width = 960;
+      options.canvas.height = 540;
+      options.onRuntimeInitialized();
+      return {
+        FS: { analyzePath: () => ({ exists: false }), streams: [] },
+        _j2me_get_frame_count: () => coreFrame,
+        pauseMainLoop: () => {
+          if (emLoopRafId) {
+            fixture.frameWindow.cancelAnimationFrame(emLoopRafId);
+            emLoopRafId = 0;
+          }
+        },
+        resumeMainLoop: () => {
+          emLoopRafId = fixture.frameWindow.requestAnimationFrame(emLoop);
+        },
+        _j2me_request_pause: (value) => { pauseState = value; },
+        _j2me_get_pause_state: () => pauseState,
+        callMain: () => {
+          emLoopRafId = fixture.frameWindow.requestAnimationFrame(emLoop);
+          options.print("HOST_BRIDGE_READY");
+        }
+      };
+    }
+  });
+
+  try {
+    await runtime.mount(fixture.target);
+    fixture.flushRaf();
+    assert.equal(await (await runtime.screenshot()).text(), "initial-frame");
+
+    await runtime.pause();
+    // Paused runtime must not keep an idle mirror rAF spinning.
+    assert.equal(fixture.pendingRafCount(), 0);
+
+    await runtime.resume();
+    // Simulate WebGL2 preserveDrawingBuffer:false clearing between composite ticks.
+    fixture.setSourceTag("cleared-after-composite");
+    emLoopPendingTag = "post-resume-frame";
+    fixture.flushRaf();
+    // Emscripten's main loop must run before mirror so mirror captures post-resume-frame
+    // in the same animation frame instead of reading cleared pixels on the next tick.
+    assert.equal(await (await runtime.screenshot()).text(), "post-resume-frame");
+  } finally {
+    if (emLoopRafId) fixture.frameWindow.cancelAnimationFrame(emLoopRafId);
+    await runtime.exit().catch(() => undefined);
+  }
+});
+
+test("mount waits one animation frame after HOST_BRIDGE_READY so a queued MIDlet first frame replaces any startup-menu frame", async () => {
+  const fixture = await createMountFixture({ maxTimeoutMs: 250 });
+  let coreFrame = 1;
+  let pauseState = 0;
+  let emitReady = null;
+  let queuedMidletRender = false;
+  let emLoopRafId = 0;
+  const emLoop = () => {
+    emLoopRafId = 0;
+    if (queuedMidletRender) {
+      queuedMidletRender = false;
+      coreFrame = 2;
+      fixture.setSourceTag("midlet-first-frame");
+    }
+    emLoopRafId = fixture.frameWindow.requestAnimationFrame(emLoop);
+  };
+  const runtime = createRuntime(fixture.config, {
+    frameWindow: fixture.frameWindow,
+    moduleFactory: async (options) => {
+      options.canvas.width = 960;
+      options.canvas.height = 540;
+      options.onRuntimeInitialized();
+      return {
+        FS: { analyzePath: () => ({ exists: false }), streams: [] },
+        _j2me_get_frame_count: () => coreFrame,
+        pauseMainLoop: () => {
+          if (emLoopRafId) {
+            fixture.frameWindow.cancelAnimationFrame(emLoopRafId);
+            emLoopRafId = 0;
+          }
+        },
+        _j2me_request_pause: (value) => { pauseState = value; },
+        _j2me_get_pause_state: () => pauseState,
+        callMain: () => {
+          emLoopRafId = fixture.frameWindow.requestAnimationFrame(emLoop);
+          emitReady = () => options.print("HOST_BRIDGE_READY");
+        }
+      };
+    }
+  });
+
+  try {
+    let mounted = false;
+    const mounting = runtime.mount(fixture.target).then(() => { mounted = true; });
+    while (!emitReady) await new Promise((resolve) => setTimeout(resolve, 2));
+
+    // Frame 1 is the startup/MIDlet-selector menu captured while loading === true.
+    fixture.setSourceTag("startup-selector-menu");
+    fixture.flushRaf();
+
+    // Now the chosen MIDlet queues GDesktop.flush for the next rAF and emits HOST_BRIDGE_READY.
+    queuedMidletRender = true;
+    emitReady();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(mounted, false, "mount must wait for the queued animation frame before resolving");
+
+    // Next browser animation frame runs emLoop (renders midlet-first-frame), mirror, then resolves mount.
+    fixture.flushRaf();
+    await mounting;
+    assert.equal(mounted, true);
+
+    await runtime.pause();
+    assert.equal(await (await runtime.screenshot()).text(), "midlet-first-frame");
+  } finally {
+    if (emLoopRafId) fixture.frameWindow.cancelAnimationFrame(emLoopRafId);
+    await runtime.exit().catch(() => undefined);
+  }
+});
+
+test("screenshot aborts with AbortError when exit races with waitForPresentedFrame", async () => {
+  const fixture = await createMountFixture({ maxTimeoutMs: 250 });
+  let pauseState = 0;
+  const runtime = createRuntime(fixture.config, {
+    frameWindow: fixture.frameWindow,
+    moduleFactory: async (options) => {
+      options.canvas.width = 960;
+      options.canvas.height = 540;
+      options.onRuntimeInitialized();
+      return {
+        FS: { analyzePath: () => ({ exists: false }), streams: [] },
+        _j2me_get_frame_count: () => 0,
+        _j2me_request_pause: (value) => { pauseState = value; },
+        _j2me_get_pause_state: () => pauseState,
+        callMain: () => { options.print("HOST_BRIDGE_READY"); }
+      };
+    }
+  });
+
+  try {
+    const mounting = runtime.mount(fixture.target);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    fixture.flushRaf();
+    await mounting;
+
+    const shotPromise = runtime.screenshot();
+    await Promise.resolve();
+    await Promise.resolve();
+    const exiting = runtime.exit();
+    const err = await shotPromise.then(() => null, (error) => error);
+    await exiting;
+    assert.equal(err?.name, "AbortError");
+  } finally {
+    await runtime.exit().catch(() => undefined);
+  }
+});
+
+test("waitForPresentedFrame settles promptly on visibilitychange when tab becomes hidden", async () => {
+  const fixture = await createMountFixture({ maxTimeoutMs: 250 });
+  let pauseState = 0;
+  const runtime = createRuntime(fixture.config, {
+    frameWindow: fixture.frameWindow,
+    moduleFactory: async (options) => {
+      options.canvas.width = 960;
+      options.canvas.height = 540;
+      options.onRuntimeInitialized();
+      return {
+        FS: { analyzePath: () => ({ exists: false }), streams: [] },
+        _j2me_get_frame_count: () => 0,
+        _j2me_request_pause: (value) => { pauseState = value; },
+        _j2me_get_pause_state: () => pauseState,
+        callMain: () => { options.print("HOST_BRIDGE_READY"); }
+      };
+    }
+  });
+
+  try {
+    const mounting = runtime.mount(fixture.target);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    fixture.flushRaf();
+    await mounting;
+
+    const start = Date.now();
+    const shotPromise = runtime.screenshot();
+    await Promise.resolve();
+    await Promise.resolve();
+    fixture.frameWindow.document.hidden = true;
+    fixture.frameWindow.document.dispatchEvent(new Event("visibilitychange"));
+    await assert.rejects(shotPromise, /PLAYER_SCREENSHOT_UNAVAILABLE/u);
+    assert.ok(Date.now() - start < 30, "hidden tab must abort frame wait promptly instead of waiting out timers");
   } finally {
     await runtime.exit().catch(() => undefined);
   }

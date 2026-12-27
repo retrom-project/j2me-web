@@ -15,7 +15,7 @@ function setup() {
   };
   const output = {
     drawImage() { calls.display++; },
-    createImageData(w, h) { return { data: new Uint8ClampedArray(w * h * 4) }; },
+    createImageData(w, h) { return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }; },
     putImageData(image) { calls.scaled++; calls.lastImage = image; }
   };
   const surface = {
@@ -92,5 +92,17 @@ test("SCALE2X reallocates scaledImage when logicalViewport dimensions change", (
   logical.getImageData = () => ({ data: new Uint8ClampedArray(3 * 2 * 4).fill(0xaa) });
   presenter.invalidate(false);
   assert.equal(presenter.sync(1), true);
+  assert.equal(calls.lastImage.width, 6);
+  assert.equal(calls.lastImage.height, 4);
   assert.equal(calls.lastImage.data.byteLength, 6 * 4 * 4);
+
+  // Swapping width and height preserves byteLength but changes row stride.
+  const previousImage = calls.lastImage;
+  surface.logicalViewport = { width: 2, height: 3 };
+  logical.getImageData = () => ({ data: new Uint8ClampedArray(2 * 3 * 4).fill(0xbb) });
+  presenter.invalidate(false);
+  assert.equal(presenter.sync(1), true);
+  assert.notEqual(calls.lastImage, previousImage);
+  assert.equal(calls.lastImage.width, 4);
+  assert.equal(calls.lastImage.height, 6);
 });

@@ -332,6 +332,20 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
   });
   applyViewMode(surface, viewMode);
 
+  function mirror() {
+    mirrorFrame = 0;
+    if (exited || paused) return;
+    const frame = module?._j2me_get_frame_count?.() ?? 0;
+    if (frame > 0) presenter.sync(frame, !loading && viewMode === "LCD");
+    if (!loading && !startupWaiting) {
+      if (document.hasFocus() && !document.hidden) updateGamepad(frameWindow, surface.source, pressedGamepadKeys, profile);
+      else releaseKeys(frameWindow, surface.source, pressedGamepadKeys, profile);
+      mirrorCount += 1;
+      if (mirrorCount % 30 === 0) resumeRuntimeAudio(frameWindow);
+    }
+    mirrorFrame = frameWindow.requestAnimationFrame(mirror);
+  }
+
   try {
     const createModule = options.moduleFactory ?? await loadModuleFactory(runtimeBaseUrl, frameWindow, signal);
     signal.throwIfAborted();
@@ -354,20 +368,6 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
     // Start mirroring immediately after Emscripten registers its main loop so
     // the first frame rendered before HOST_BRIDGE_READY is captured on-tick
     // before compositing clears the preserveDrawingBuffer:false WebGL2 surface.
-    const mirror = () => {
-      if (exited) return;
-      if (!paused) {
-        const frame = module._j2me_get_frame_count?.() ?? 0;
-        if (frame > 0) presenter.sync(frame, !loading && viewMode === "LCD");
-        if (!loading && !startupWaiting) {
-          if (document.hasFocus() && !document.hidden) updateGamepad(frameWindow, surface.source, pressedGamepadKeys, profile);
-          else releaseKeys(frameWindow, surface.source, pressedGamepadKeys, profile);
-          mirrorCount += 1;
-          if (mirrorCount % 30 === 0) resumeRuntimeAudio(frameWindow);
-        }
-      }
-      mirrorFrame = frameWindow.requestAnimationFrame(mirror);
-    };
     mirrorFrame = frameWindow.requestAnimationFrame(mirror);
     // User think time has no execution deadline. Only a published, actionable
     // choice suspends this clock; parsing/loading/selected startup remain bounded.
@@ -380,6 +380,12 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
         throw new Error("J2ME_HOST_BRIDGE_UNAVAILABLE");
       await new Promise(resolve => frameWindow.setTimeout(resolve, 20));
     }
+    // Wait one browser animation frame so any pending GDesktop.flush queued
+    // right before firstFramePresented/HOST_BRIDGE_READY is swapped by
+    // Emscripten's main loop and captured by mirror() before mount() resolves.
+    await waitForAnimationFrame();
+    if (coreError) throw coreError;
+    signal.throwIfAborted();
     loading = false;
     if (presenter.frame !== null) presenter.sync(presenter.frame, viewMode === "LCD");
     surface.source.focus({ preventScroll: true });
@@ -427,7 +433,10 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
   async function cleanup() {
     if (exited) return;
     exited = true;
-    if (mirrorFrame) frameWindow.cancelAnimationFrame(mirrorFrame);
+    if (mirrorFrame) {
+      frameWindow.cancelAnimationFrame(mirrorFrame);
+      mirrorFrame = 0;
+    }
     releaseKeys(frameWindow, surface.source, pressedGamepadKeys, profile);
     releaseKeys(frameWindow, surface.source, pressedVirtualKeys, profile);
     audioActivation.remove();
@@ -497,6 +506,7 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
     screenshot: async () => {
       if (!paused && presenter.frame === null) {
         await waitForPresentedFrame();
+        signal.throwIfAborted();
       }
       if (presenter.frame === null) {
         throw new Error("PLAYER_SCREENSHOT_UNAVAILABLE");
@@ -565,24 +575,33 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
     unlockAudio: () => resumeRuntimeAudio(frameWindow)
   };
 
+  function waitForAnimationFrame(timeoutMs = 250) {
+    if (exited || paused || signal.aborted || document.hidden) return Promise.resolve();
+    return new Promise((resolve) => {
+      let settled = false;
+      let rafId = 0;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", finish);
+        document.removeEventListener("visibilitychange", onVisibility);
+        frameWindow.clearTimeout(timer);
+        if (rafId) frameWindow.cancelAnimationFrame?.(rafId);
+        resolve();
+      };
+      const onVisibility = () => {
+        if (document.hidden) finish();
+      };
+      signal.addEventListener("abort", finish, { once: true });
+      document.addEventListener("visibilitychange", onVisibility);
+      const timer = frameWindow.setTimeout(finish, timeoutMs);
+      rafId = frameWindow.requestAnimationFrame(finish);
+    });
+  }
+
   async function waitForPresentedFrame(maxFrames = 3) {
-    for (let attempt = 0; attempt < maxFrames && presenter.frame === null && !paused && !exited && !document.hidden; attempt += 1) {
-      if (signal.aborted) break;
-      await new Promise((resolve) => {
-        let settled = false;
-        let rafId = 0;
-        const finish = () => {
-          if (settled) return;
-          settled = true;
-          signal.removeEventListener("abort", finish);
-          frameWindow.clearTimeout(timer);
-          if (rafId) frameWindow.cancelAnimationFrame?.(rafId);
-          resolve();
-        };
-        signal.addEventListener("abort", finish, { once: true });
-        const timer = frameWindow.setTimeout(finish, 50);
-        rafId = frameWindow.requestAnimationFrame(finish);
-      });
+    for (let attempt = 0; attempt < maxFrames && presenter.frame === null && !paused && !exited && !document.hidden && !signal.aborted; attempt += 1) {
+      await waitForAnimationFrame();
     }
   }
 
@@ -598,6 +617,10 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
       releaseKeys(frameWindow, surface.source, pressedVirtualKeys, profile);
       frameWindow.dispatchEvent(new frameWindow.Event("blur"));
       paused = true;
+      if (mirrorFrame) {
+        frameWindow.cancelAnimationFrame(mirrorFrame);
+        mirrorFrame = 0;
+      }
       module.pauseMainLoop?.();
       pauseAudio(frameWindow);
       if (typeof module._j2me_request_pause !== "function") throw new Error("J2ME_RUNTIME_ASSET_INVALID");
@@ -617,6 +640,11 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
       await waitCoreState(0);
       paused = false;
       module.resumeMainLoop?.();
+      // Reschedule mirror strictly after module.resumeMainLoop() so Emscripten's
+      // main loop stays ahead of mirror in the rAF queue and never leaves
+      // preserveDrawingBuffer:false WebGL2 reads one frame behind compositing.
+      if (mirrorFrame) frameWindow.cancelAnimationFrame(mirrorFrame);
+      mirrorFrame = frameWindow.requestAnimationFrame(mirror);
       resumeRuntimeAudio(frameWindow);
       surface.source.focus({ preventScroll: true });
     } catch (error) {
