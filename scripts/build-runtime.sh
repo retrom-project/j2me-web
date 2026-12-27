@@ -5,11 +5,11 @@ PROJECT_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 CACHE_ROOT="$PROJECT_ROOT/.cache/upstream"
 OUTPUT_ROOT="$PROJECT_ROOT/public/runtime"
 MINIJVM_REPOSITORY="${MINIJVM_REPOSITORY:-https://github.com/retrom-project/miniJVM.git}"
-MINIJVM_COMMIT="${MINIJVM_COMMIT:-b335244aaa1f918c00af5bd025f7bec25f6b5e60}"
+MINIJVM_COMMIT="${MINIJVM_COMMIT:-d4225dd17f27a0a1475aaf4db4de6cd6814bdba5}"
 FREEJ2ME_REPOSITORY="${FREEJ2ME_REPOSITORY:-https://github.com/retrom-project/freej2meOnMinijvm.git}"
-FREEJ2ME_COMMIT="${FREEJ2ME_COMMIT:-dbadb72b6ca4afde8b4790c77cfebd855070d20f}"
+FREEJ2ME_COMMIT="${FREEJ2ME_COMMIT:-b21218731a57ae0a57df21f3c76a01c6486477f2}"
 FREEJ2ME_PLUS_REPOSITORY="${FREEJ2ME_PLUS_REPOSITORY:-https://github.com/retrom-project/freej2me-plus.git}"
-FREEJ2ME_PLUS_COMMIT="${FREEJ2ME_PLUS_COMMIT:-e2b4ddff0476f90b5fe33474b66c5ad681e654e7}"
+FREEJ2ME_PLUS_COMMIT="${FREEJ2ME_PLUS_COMMIT:-3bbee36b3942c08de65e9e3fe2795156aab0a41b}"
 TINYSOUNDFONT_REPOSITORY="https://github.com/schellingb/TinySoundFont.git"
 TINYSOUNDFONT_COMMIT="853a0a171759f1ddba0de1442133a75912bbeffa"
 FFMPEG_REPOSITORY="https://github.com/FFmpeg/FFmpeg.git"
@@ -143,7 +143,18 @@ mkdir -p "$DIST/lib"
 
 compile_jar "$MINI/minijvm/java/src/main" "$DIST/lib/minijvm_rt.jar" . . /build/classes/minijvm
 compile_jar "$MINI/desktop/glfw_gui/java/src/main" "$DIST/lib/glfw_gui.jar" "$DIST/lib/minijvm_rt.jar" . /build/classes/glfw
-compile_jar "$MINI/extlib/xgui/src/main" "$DIST/lib/xgui.jar" "$DIST/lib/minijvm_rt.jar" "$DIST/lib/glfw_gui.jar" /build/classes/xgui
+# Strip the 13 MB desktop XGUI Noto CJK TTF from xgui.jar before packaging:
+# J2ME games render all text (including CJK) through BitmapFont (/12txt.fnt).
+mkdir -p /build/classes/xgui
+find "$MINI/extlib/xgui/src/main/java" -name "*.java" -print > /build/classes/xgui/sources.txt
+javac -source 8 -target 8 -encoding UTF-8 \
+  -bootclasspath "$DIST/lib/minijvm_rt.jar" -cp "$DIST/lib/glfw_gui.jar" \
+  -d /build/classes/xgui @/build/classes/xgui/sources.txt
+if [[ -d "$MINI/extlib/xgui/src/main/resource" ]]; then
+  cp -R "$MINI/extlib/xgui/src/main/resource/." /build/classes/xgui/
+  rm -f /build/classes/xgui/res/NotoEmoji+NotoSansCJKSC-Regular.ttf
+fi
+jar cf "$DIST/lib/xgui.jar" -C /build/classes/xgui .
 mkdir -p /build/classes/xgui-tests
 javac -source 8 -target 8 -encoding UTF-8 \
   -bootclasspath "$DIST/lib/minijvm_rt.jar" \
@@ -180,6 +191,12 @@ javac -source 8 -target 8 -encoding UTF-8 \
   -d /build/classes/freej2me @/build/classes/freej2me/sources.txt
 source /project/scripts/adapter-resources.sh
 copy_adapter_resources "$APP/src/main/resource" /build/classes/freej2me
+mkdir -p /build/classes/fontgen
+javac -source 8 -target 8 -encoding UTF-8 -d /build/classes/fontgen /project/scripts/GenerateSupplementFont.java
+java -Djava.awt.headless=true -cp /build/classes/fontgen GenerateSupplementFont \
+  "$APP/src/main/resource/12txt.fnt" \
+  "$MINI/extlib/xgui/src/main/resource/res/NotoEmoji+NotoSansCJKSC-Regular.ttf" \
+  /build/classes/freej2me/12txt_ext.bin
 mkdir -p /build/classes/freej2me/lib
 cp "$DIST/lib/freej2me-plus.jar" /build/classes/freej2me/lib/freej2me.jar
 jar cf "$DIST/lib/freej2meonminijvm.jar" -C /build/classes/freej2me .
@@ -253,6 +270,9 @@ java -cp /build/classes/freej2me-plus javax.microedition.rms.RecordStoreStorageT
 java -Djava.awt.headless=true -cp /build/classes/freej2me-plus org.recompile.mobile.MiniJvmRecordStoreTest /build/lifecycle.jar
 mkdir -p /build/classes/vm-tests
 javac -source 8 -target 8 -d /build/classes/vm-tests "$MINI/minijvm/test/java/ClassInitializationTest.java" "$MINI/minijvm/test/java/ClassInitializationReentryTest.java"
+# freej2me-plus.jar is already embedded inside freej2meonminijvm.jar as lib/freej2me.jar;
+# remove the duplicate top-level copy before preloading /build/dist into runtime.data.
+rm -f "$DIST/lib/freej2me-plus.jar"
 '
 
 echo "[2/4] Compiling miniJVM to WebAssembly"
@@ -269,7 +289,8 @@ mapfile -t gui_sources < <(find desktop/glfw_gui/c -type f -name "*.c" ! -path "
 bash minijvm/test/native/run-zip-test.sh
 bash minijvm/test/native/run-lock-test.sh
 bash minijvm/test/native/run-io-test.sh
-bash minijvm/test/native/run-vm-test.sh /build/dist/lib /build/classes/vm-tests:/build/classes/freej2me-tests
+bash minijvm/test/native/run-vm-test.sh /build/dist/lib /build/classes/vm-tests:/build/classes/freej2me-tests \
+  com.ebsee.emu.GraphicsClipAndFontTest:GRAPHICS_CLIP_AND_FONT_VERIFIED
 
 cc -std=c11 -O2 -Wall -Wextra -Werror desktop/glfw_gui/test/pixel_buffer_test.c -lm -o /build/pixel-buffer-test
 /build/pixel-buffer-test
@@ -282,7 +303,7 @@ emcc -O3 -msimd128 -o /build/wasm/runtime.js \
   "${vm_sources[@]}" "${gui_sources[@]}" \
   --preload-file /build/dist@/ \
   -pthread -lm -ldl -lglfw3 -lidbfs.js \
-  -s USE_PTHREADS=1 -s PTHREAD_POOL_SIZE=8 \
+  -s USE_PTHREADS=1 -s PTHREAD_POOL_SIZE=10 \
   -s USE_WEBGL2=1 -s USE_GLFW=3 -s MIN_WEBGL_VERSION=2 -s MAX_WEBGL_VERSION=2 \
   -s INITIAL_MEMORY=134217728 -s ALLOW_MEMORY_GROWTH=1 \
   -s FORCE_FILESYSTEM=1 -s EXIT_RUNTIME=0 \

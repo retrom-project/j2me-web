@@ -132,12 +132,18 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
     () => fetchJar(config.source, frameWindow, reportProgress, signal));
   reportProgress({ phase: "PROJECT_CONTENT", loadedBytes: jarBytes.length, totalBytes: config.source.sizeBytes });
   signal.throwIfAborted();
+  const hasExplicitViewport = Boolean(config.adapter.viewport || config.adapter.compatibilityProfile?.viewport);
+  const manifestViewport = hasExplicitViewport ? null : await detectManifestViewport(jarBytes);
   const profile = resolveCompatibilityProfile(config.source, {
     ...config.adapter.compatibilityProfile,
+    ...(manifestViewport ? { viewport: manifestViewport } : {}),
     ...(config.adapter.viewport ? { viewport: config.adapter.viewport } : {})
   });
   const initialScalingMode = config.adapter.scalingMode ?? "SHARP_FIT";
-  const surface = createSurface(document, frameWindow, profile.viewport, initialScalingMode);
+  const effectiveViewport = (profile.rotation === 90 || profile.rotation === 270)
+    ? { width: profile.viewport.height, height: profile.viewport.width }
+    : { ...profile.viewport };
+  const surface = createSurface(document, frameWindow, effectiveViewport, initialScalingMode);
   const presenter = new LcdPresenter(surface);
   target.replaceChildren(surface.root);
   const runtimeBaseUrl = new URL(normalizedBase(config.adapter.runtimeBaseUrl), document.baseURI);
@@ -155,11 +161,12 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
   const initialized = deferred();
   let module = null;
   let exited = false;
+  let loading = true;
   let paused = false;
   let mirrorFrame = 0;
   let mirrorCount = 0;
   let viewMode = "LCD";
-  let viewport = { ...profile.viewport };
+  let viewport = { ...effectiveViewport };
   let scalingMode = initialScalingMode;
   let exitReported = false;
   let coreFailed = false;
@@ -168,6 +175,9 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
   let startupWaiting = false;
   let startupLastExecution = frameWindow.performance.now();
   let startupChoiceRequested = false;
+  const browserStorageRoot = `/j2me-rms/${config.contentDigest.toLowerCase()}`;
+  let lastRmsSignature = null;
+  let lastRmsFiles = null;
   const pressedGamepadKeys = new Set();
   const pressedVirtualKeys = new Set();
   let inputProbe = null;
@@ -213,13 +223,17 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
       return;
     }
     diagnostic(`${error ? "[error] " : ""}${message}`);
-    if (/HOST_STARTUP_EXECUTING/u.test(String(message))) {
+    const text = String(message).trim();
+    if (!error && /^(?:\[j2me-web\] )?HOST_STARTUP_EXECUTING(?: [1-9][0-9]{0,3})?$/u.test(text)) {
       startupWaiting = false;
       startupLastExecution = frameWindow.performance.now();
     }
-    if (String(message).includes("HOST_STARTUP_CHOICES ") && !startupChoiceRequested) {
+    const choicesMatch = !error && !startupChoiceRequested
+      ? /^(?:\[j2me-web\] )?HOST_STARTUP_CHOICES (.+)$/u.exec(text)
+      : null;
+    if (choicesMatch) {
       startupChoiceRequested = true;
-      const encoded = String(message).split("HOST_STARTUP_CHOICES ")[1];
+      const encoded = choicesMatch[1];
       try {
         const choices = encoded.split(",").map(entry => {
           const [id, hex] = entry.split("=");
@@ -235,12 +249,14 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
         }).catch(error => { if (!signal.aborted && !exited) fatal(error); });
       } catch (error) { fatal(error); }
     }
-    if (/HOST_BRIDGE_READY/u.test(String(message))) hostBridgeReady.resolve();
-    if (/HOST_BRIDGE_FAILED/u.test(String(message))) {
-      const reason = String(message).split("HOST_BRIDGE_FAILED")[1].trim();
+    if (!error && /^(?:\[j2me-web\] )?HOST_BRIDGE_READY$/u.test(text)) hostBridgeReady.resolve();
+    const failedMatch = !error ? /^(?:\[j2me-web\] )?HOST_BRIDGE_FAILED(?: (.*))?$/u.exec(text) : null;
+    if (failedMatch) {
+      const reason = (failedMatch[1] ?? "").trim();
       fatal(new Error("J2ME_STARTUP_FAILED", {cause: new Error(reason)}));
     }
-    if (!exitReported && /MIDLET_EXIT_REQUESTED|MIDlet sent Destroyed Notification|APP TERMINATED!/u.test(String(message))) {
+    if (!exitReported && (/^(?:\[j2me-web\] )?MIDLET_EXIT_REQUESTED$/u.test(text) ||
+      /MIDlet sent Destroyed Notification|APP TERMINATED!/u.test(text))) {
       exitReported = true;
       reportExitRequested();
     }
@@ -285,7 +301,7 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
     onAbort: fatal
   });
 
-  const inputGate = installInputGate(frameWindow, () => paused || exited);
+  const inputGate = installInputGate(frameWindow, () => loading || startupWaiting || paused || exited);
   const releaseInput = () => {
     releaseKeys(frameWindow, surface.source, pressedGamepadKeys, profile);
     releaseKeys(frameWindow, surface.source, pressedVirtualKeys, profile);
@@ -308,13 +324,27 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
   const pointerHandlers = installPointerForwarding(surface, frameWindow, () => {
     surface.source.focus({ preventScroll: true });
     resumeRuntimeAudio(frameWindow);
-  }, () => !paused && !exited);
+  }, () => !loading && !startupWaiting && !paused && !exited);
   const audioActivation = installAudioActivation({
     frameWindow,
     targets: [surface.source, surface.display],
     isActive: () => !paused && !exited
   });
   applyViewMode(surface, viewMode);
+
+  function mirror() {
+    mirrorFrame = 0;
+    if (exited || paused) return;
+    const frame = module?._j2me_get_frame_count?.() ?? 0;
+    if (frame > 0) presenter.sync(frame, !loading && viewMode === "LCD");
+    if (!loading && !startupWaiting) {
+      if (document.hasFocus() && !document.hidden) updateGamepad(frameWindow, surface.source, pressedGamepadKeys, profile);
+      else releaseKeys(frameWindow, surface.source, pressedGamepadKeys, profile);
+      mirrorCount += 1;
+      if (mirrorCount % 30 === 0) resumeRuntimeAudio(frameWindow);
+    }
+    mirrorFrame = frameWindow.requestAnimationFrame(mirror);
+  }
 
   try {
     const createModule = options.moduleFactory ?? await loadModuleFactory(runtimeBaseUrl, frameWindow, signal);
@@ -335,6 +365,10 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
     signal.throwIfAborted();
     if (typeof module.callMain !== "function") throw new Error("J2ME_RUNTIME_ASSET_INVALID");
     module.callMain(moduleOptions.arguments);
+    // Start mirroring immediately after Emscripten registers its main loop so
+    // the first frame rendered before HOST_BRIDGE_READY is captured on-tick
+    // before compositing clears the preserveDrawingBuffer:false WebGL2 surface.
+    mirrorFrame = frameWindow.requestAnimationFrame(mirror);
     // User think time has no execution deadline. Only a published, actionable
     // choice suspends this clock; parsing/loading/selected startup remain bounded.
     let ready = false;
@@ -346,19 +380,15 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
         throw new Error("J2ME_HOST_BRIDGE_UNAVAILABLE");
       await new Promise(resolve => frameWindow.setTimeout(resolve, 20));
     }
+    // Wait one browser animation frame so any pending GDesktop.flush queued
+    // right before firstFramePresented/HOST_BRIDGE_READY is swapped by
+    // Emscripten's main loop and captured by mirror() before mount() resolves.
+    await waitForAnimationFrame();
+    if (coreError) throw coreError;
+    signal.throwIfAborted();
+    loading = false;
+    if (presenter.frame !== null) presenter.sync(presenter.frame, viewMode === "LCD");
     surface.source.focus({ preventScroll: true });
-    const mirror = () => {
-      if (exited) return;
-      if (!paused) {
-        presenter.sync(module._j2me_get_frame_count(), viewMode === "LCD");
-        if (document.hasFocus() && !document.hidden) updateGamepad(frameWindow, surface.source, pressedGamepadKeys, profile);
-        else releaseKeys(frameWindow, surface.source, pressedGamepadKeys, profile);
-        mirrorCount += 1;
-        if (mirrorCount % 30 === 0) resumeRuntimeAudio(frameWindow);
-      }
-      mirrorFrame = frameWindow.requestAnimationFrame(mirror);
-    };
-    mirrorFrame = frameWindow.requestAnimationFrame(mirror);
     resumeRuntimeAudio(frameWindow);
   } catch (error) {
     await cleanup();
@@ -370,14 +400,31 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
     await syncFileSystem(module.FS, false);
   }
 
+  function isOpenRmsWriteStream(stream) {
+    if (!stream?.path || (stream.flags & 3) === 0) return false;
+    return stream.path.startsWith(`${persistenceRoot}/`) ||
+      (config.adapter.storage === "BROWSER" && stream.path.startsWith(`${browserStorageRoot}/`));
+  }
+
   function checkpointAvailability() {
     if (exited || !module?.FS) return { available: false, blocker: "NOT_READY" };
     try {
-      measureCheckpoint(readRmsFiles(module.FS, false));
-      if (module.FS.streams.some((stream) => stream?.path?.startsWith(`${persistenceRoot}/`) &&
-        (stream.flags & 3) !== 0)) return saveTracker.invalidate();
-      return saveTracker.observe(readRmsFiles(module.FS), frameWindow.performance.now());
+      const meta = readRmsFiles(module.FS, false);
+      measureCheckpoint(meta);
+      if (module.FS.streams.some(isOpenRmsWriteStream)) {
+        lastRmsSignature = null;
+        lastRmsFiles = null;
+        return saveTracker.invalidate();
+      }
+      const signature = rmsMetadataSignature(meta);
+      if (signature !== lastRmsSignature || lastRmsFiles === null) {
+        lastRmsFiles = readRmsFiles(module.FS, true);
+        lastRmsSignature = signature;
+      }
+      return saveTracker.observe(lastRmsFiles, frameWindow.performance.now());
     } catch (error) {
+      lastRmsSignature = null;
+      lastRmsFiles = null;
       saveTracker.invalidate();
       return { available: false, blocker: /^J2ME_CHECKPOINT_/u.test(error?.message) ? "UNSUPPORTED" : "BUSY" };
     }
@@ -386,7 +433,10 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
   async function cleanup() {
     if (exited) return;
     exited = true;
-    if (mirrorFrame) frameWindow.cancelAnimationFrame(mirrorFrame);
+    if (mirrorFrame) {
+      frameWindow.cancelAnimationFrame(mirrorFrame);
+      mirrorFrame = 0;
+    }
     releaseKeys(frameWindow, surface.source, pressedGamepadKeys, profile);
     releaseKeys(frameWindow, surface.source, pressedVirtualKeys, profile);
     audioActivation.remove();
@@ -453,62 +503,124 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
     },
     pause: pauseCore,
     resume: resumeCore,
-    screenshot: () => {
-      presenter.sync(module._j2me_get_frame_count(), viewMode === "LCD");
+    screenshot: async () => {
+      if (!paused && presenter.frame === null) {
+        await waitForPresentedFrame();
+        signal.throwIfAborted();
+      }
+      if (presenter.frame === null) {
+        throw new Error("PLAYER_SCREENSHOT_UNAVAILABLE");
+      }
       return canvasBlob(surface.staging);
     },
     setVolume: (value) => {
       frameWindow.__j2meAudioProfile.masterGain = value;
       const audio = frameWindow.__j2meWebAudio;
-      if (!audio?.items) return;
-      for (const item of audio.items.values()) {
-        item.masterGain = value;
-        if (item.gain) item.gain.gain.value = item.volume * item.profileGain * value;
+      if (audio?.items) {
+        for (const item of audio.items.values()) {
+          item.masterGain = value;
+          if (item.gain) item.gain.gain.value = item.volume * item.profileGain * value;
+        }
+      }
+      for (const device of frameWindow.miniaudio?.devices || []) {
+        if (device?.gainNode?.gain) device.gainNode.gain.value = value;
       }
     },
     setScalingMode: (mode) => {
       if (!validScalingMode(mode)) throw new Error("J2ME_SCALING_MODE_INVALID");
       scalingMode = mode;
       resizeDisplay(surface, viewport, scalingMode);
-      presenter.invalidate();
-      presenter.sync(module._j2me_get_frame_count(), viewMode === "LCD");
+      // Never read the preserveDrawingBuffer:false WebGL2 source off-tick;
+      // re-present the retained logical frame from staging until mirror()
+      // captures newer core frames inside requestAnimationFrame.
+      presenter.invalidate(false);
+      if (presenter.frame !== null) presenter.sync(presenter.frame, viewMode === "LCD");
       surface.source.focus({ preventScroll: true });
     },
-    setInput: (action, pressed) => {
+    setInput: (action, pressed, options) => {
       if (!VIRTUAL_KEY_ACTIONS.includes(action) || typeof pressed !== "boolean") {
         throw new Error("J2ME_INPUT_INVALID");
       }
-      if (paused || exited) return;
+      if (loading || startupWaiting || paused || exited) return;
       const alreadyPressed = pressedVirtualKeys.has(action);
+      if (pressed && alreadyPressed && options?.repeat === true) {
+        dispatchAction(frameWindow, surface.source, action, true, profile, true);
+        return;
+      }
       if (pressed === alreadyPressed) return;
-      dispatchAction(frameWindow, surface.source, action, pressed, profile);
+      dispatchAction(frameWindow, surface.source, action, pressed, profile, false);
       if (pressed) pressedVirtualKeys.add(action);
       else pressedVirtualKeys.delete(action);
     },
     setViewMode: (mode) => {
       viewMode = mode;
       applyViewMode(surface, viewMode);
-      presenter.invalidate();
-      presenter.sync(module._j2me_get_frame_count(), viewMode === "LCD");
+      // Never read the preserveDrawingBuffer:false WebGL2 source off-tick;
+      // re-present the retained logical frame from staging until mirror()
+      // captures newer core frames inside requestAnimationFrame.
+      presenter.invalidate(false);
+      if (presenter.frame !== null) presenter.sync(presenter.frame, viewMode === "LCD");
       surface.source.focus({ preventScroll: true });
     },
     setViewport: (value) => {
       if (!validViewport(value)) throw new Error("J2ME_VIEWPORT_INVALID");
       viewport = { width: value.width, height: value.height };
       resizeDisplay(surface, viewport, scalingMode);
-      presenter.invalidate(true);
-      presenter.sync(module._j2me_get_frame_count(), viewMode === "LCD");
+      // Never read the preserveDrawingBuffer:false WebGL2 source off-tick;
+      // resizeDisplay retains the previous logical frame in staging until
+      // the next core presentation updates it inside requestAnimationFrame.
+      presenter.invalidate(false);
+      if (presenter.frame !== null) presenter.sync(presenter.frame, viewMode === "LCD");
     },
     unlockAudio: () => resumeRuntimeAudio(frameWindow)
   };
 
+  function waitForAnimationFrame(timeoutMs = 250) {
+    if (exited || paused || signal.aborted || document.hidden) return Promise.resolve();
+    return new Promise((resolve) => {
+      let settled = false;
+      let rafId = 0;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", finish);
+        document.removeEventListener("visibilitychange", onVisibility);
+        frameWindow.clearTimeout(timer);
+        if (rafId) frameWindow.cancelAnimationFrame?.(rafId);
+        resolve();
+      };
+      const onVisibility = () => {
+        if (document.hidden) finish();
+      };
+      signal.addEventListener("abort", finish, { once: true });
+      document.addEventListener("visibilitychange", onVisibility);
+      const timer = frameWindow.setTimeout(finish, timeoutMs);
+      rafId = frameWindow.requestAnimationFrame(finish);
+    });
+  }
+
+  async function waitForPresentedFrame(maxFrames = 3) {
+    for (let attempt = 0; attempt < maxFrames && presenter.frame === null && !paused && !exited && !document.hidden && !signal.aborted; attempt += 1) {
+      await waitForAnimationFrame();
+    }
+  }
+
   async function pauseCore(allowAborted = false) {
     if (exited || paused) throw new Error("J2ME_RUNTIME_INVALID_STATE");
     try {
+      if (!allowAborted && presenter.frame === null) {
+        await waitForPresentedFrame();
+        if (exited || paused) throw new Error("J2ME_RUNTIME_INVALID_STATE");
+        signal.throwIfAborted();
+      }
       releaseKeys(frameWindow, surface.source, pressedGamepadKeys, profile);
       releaseKeys(frameWindow, surface.source, pressedVirtualKeys, profile);
       frameWindow.dispatchEvent(new frameWindow.Event("blur"));
       paused = true;
+      if (mirrorFrame) {
+        frameWindow.cancelAnimationFrame(mirrorFrame);
+        mirrorFrame = 0;
+      }
       module.pauseMainLoop?.();
       pauseAudio(frameWindow);
       if (typeof module._j2me_request_pause !== "function") throw new Error("J2ME_RUNTIME_ASSET_INVALID");
@@ -528,6 +640,11 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
       await waitCoreState(0);
       paused = false;
       module.resumeMainLoop?.();
+      // Reschedule mirror strictly after module.resumeMainLoop() so Emscripten's
+      // main loop stays ahead of mirror in the rAF queue and never leaves
+      // preserveDrawingBuffer:false WebGL2 reads one frame behind compositing.
+      if (mirrorFrame) frameWindow.cancelAnimationFrame(mirrorFrame);
+      mirrorFrame = frameWindow.requestAnimationFrame(mirror);
       resumeRuntimeAudio(frameWindow);
       surface.source.focus({ preventScroll: true });
     } catch (error) {
@@ -553,8 +670,9 @@ async function fetchJar(source, frameWindow, reportProgress, signal) {
   try { response = await abortable(frameWindow.fetch(source.url, { signal }), signal); }
   catch (error) { signal.throwIfAborted(); throw new Error("J2ME_CONTENT_FETCH_FAILED", { cause: error }); }
   if (!response.ok) throw new Error("J2ME_CONTENT_FETCH_FAILED");
+  const contentEncoding = response.headers.get("content-encoding");
   const declaredLength = Number(response.headers.get("content-length"));
-  if (Number.isSafeInteger(declaredLength) && declaredLength > 0 && declaredLength !== source.sizeBytes) {
+  if (!contentEncoding && Number.isSafeInteger(declaredLength) && declaredLength > 0 && declaredLength !== source.sizeBytes) {
     throw new Error("J2ME_CONTENT_SIZE_MISMATCH");
   }
 
@@ -595,6 +713,7 @@ function prepareFileSystem(moduleOptions, jarBytes, profile, storage, contentDig
   signal.throwIfAborted();
   const fs = moduleOptions.FS;
   if (!fs) throw new Error("J2ME_RUNTIME_FILESYSTEM_UNAVAILABLE");
+  patchMemfsRename(fs);
   if (!fs.analyzePath(persistenceRoot).exists) fs.mkdirTree(persistenceRoot);
   const finish = () => {
     fs.writeFile("/game.jar", jarBytes);
@@ -693,11 +812,26 @@ function resizeDisplay(surface, viewport, scalingMode) {
   surface.scalingMode = scalingMode;
   surface.display.width = viewport.width * factor;
   surface.display.height = viewport.height * factor;
+  const stagingChanged = surface.staging.width !== viewport.width || surface.staging.height !== viewport.height;
+  let snapshot = null;
+  if (stagingChanged && surface.staging.width > 0 && surface.staging.height > 0 &&
+    surface.staging.ownerDocument?.createElement) {
+    snapshot = surface.staging.ownerDocument.createElement("canvas");
+    snapshot.width = surface.staging.width;
+    snapshot.height = surface.staging.height;
+    const snapCtx = snapshot.getContext("2d", { alpha: false });
+    if (snapCtx) snapCtx.drawImage(surface.staging, 0, 0);
+  }
   if (surface.staging.width !== viewport.width) surface.staging.width = viewport.width;
   if (surface.staging.height !== viewport.height) surface.staging.height = viewport.height;
-  surface.scaledPixels = scalingMode === "SCALE2X"
-    ? new Uint32Array(viewport.width * viewport.height * 4)
-    : null;
+  if (snapshot) {
+    const stagingCtx = surface.staging.getContext("2d", { alpha: false });
+    if (stagingCtx) {
+      stagingCtx.imageSmoothingEnabled = false;
+      stagingCtx.drawImage(snapshot, 0, 0, snapshot.width, snapshot.height,
+        0, 0, viewport.width, viewport.height);
+    }
+  }
   surface.scaledImage = null;
   surface.display.style.aspectRatio = `${viewport.width} / ${viewport.height}`;
   const context = surface.display.getContext("2d", { alpha: false });
@@ -732,11 +866,17 @@ function installPointerForwarding(surface, frameWindow, activate, isActive) {
   const forward = (event) => {
     if (!isActive() || surface.display.style.display === "none") return;
     event.preventDefault();
-    if (event.type === "pointerdown") surface.display.setPointerCapture?.(event.pointerId);
+    if (event.type === "pointerdown") {
+      try { surface.display.setPointerCapture?.(event.pointerId); } catch { /* Synthetic pointers cannot be captured. */ }
+    }
     const output = surface.display.getBoundingClientRect();
     const source = surface.source.getBoundingClientRect();
-    const x = 2 + (event.clientX - output.left) / Math.max(1, output.width) * surface.logicalViewport.width;
-    const y = 32 + (event.clientY - output.top) / Math.max(1, output.height) * surface.logicalViewport.height;
+    const rawX = (event.clientX - output.left) / Math.max(1, output.width) * surface.logicalViewport.width;
+    const rawY = (event.clientY - output.top) / Math.max(1, output.height) * surface.logicalViewport.height;
+    const clampedX = Math.max(0, Math.min(Math.max(0, surface.logicalViewport.width - 1), rawX));
+    const clampedY = Math.max(0, Math.min(Math.max(0, surface.logicalViewport.height - 1), rawY));
+    const x = 2 + clampedX;
+    const y = 32 + clampedY;
     const type = event.type === "pointerdown" ? "mousedown" :
       event.type === "pointerup" || event.type === "pointercancel" ? "mouseup" : "mousemove";
     surface.source.dispatchEvent(new frameWindow.MouseEvent(type, {
@@ -747,7 +887,7 @@ function installPointerForwarding(surface, frameWindow, activate, isActive) {
       button: event.button,
       buttons: event.buttons
     }));
-    activate();
+    if (event.type === "pointerdown") activate();
   };
   const types = ["pointerdown", "pointermove", "pointerup", "pointercancel"];
   for (const type of types) surface.display.addEventListener(type, forward);
@@ -789,11 +929,11 @@ function releaseKeys(frameWindow, canvas, pressed, profile = null) {
   pressed.clear();
 }
 
-function dispatchAction(frameWindow, canvas, action, down, profile) {
+function dispatchAction(frameWindow, canvas, action, down, profile, repeat = false) {
   const key = keyDescriptor(action, profile);
   if (!key) return;
   const event = new frameWindow.KeyboardEvent(down ? "keydown" : "keyup", {
-    bubbles: true, cancelable: true, code: key.code, key: key.key
+    bubbles: true, cancelable: true, code: key.code, key: key.key, repeat
   });
   Object.defineProperties(event, {
     keyCode: { value: key.keyCode },
@@ -812,11 +952,29 @@ function readRmsFiles(fs, readContents = true) {
       const path = relative ? `${relative}/${name}` : name;
       const stats = fs.stat(child);
       if (fs.isDir(stats.mode)) visit(child, path);
-      else files.push(readContents ? { path, bytes: fs.readFile(child) } : { path, sizeBytes: stats.size });
+      else files.push(readContents
+        ? { path, bytes: fs.readFile(child) }
+        : {
+          path,
+          ino: Number(stats.ino ?? 0),
+          sizeBytes: stats.size,
+          mtimeMs: Number(stats.mtimeMs ?? stats.mtime ?? 0),
+          ctimeMs: Number(stats.ctimeMs ?? stats.ctime ?? 0)
+        });
     }
   };
   visit(persistenceRoot, "");
   return files;
+}
+
+export function rmsMetadataSignature(meta) {
+  if (!meta.length) return "";
+  let out = "";
+  for (let i = 0; i < meta.length; i += 1) {
+    const item = meta[i];
+    out += `${item.path}:${item.ino ?? 0}:${item.sizeBytes}:${item.mtimeMs}:${item.ctimeMs ?? 0}\n`;
+  }
+  return out;
 }
 
 function clearDirectory(fs, root) {
@@ -905,6 +1063,132 @@ function canvasBlob(canvas) {
   ));
 }
 
+export function patchMemfsRename(fs) {
+  if (!fs || typeof fs.rename !== "function" || typeof fs.lookupPath !== "function" ||
+    typeof fs.hashRemoveNode !== "function" || fs.__j2meRenamePatched) return;
+  // Emscripten's FS.rename overwrites dir.contents[newName] without removing
+  // the displaced target inode from FS.nameTable; a later unlink() then exposes
+  // that stale node on stat()/open(). Evict any displaced target node after a
+  // successful rename so atomic temp-file replacements stay POSIX-consistent.
+  const originalRename = fs.rename.bind(fs);
+  fs.rename = (oldPath, newPath) => {
+    let oldNode = null;
+    let overwritten = null;
+    try { oldNode = fs.lookupPath(oldPath, { follow: false }).node; } catch { /* Let originalRename report ENOENT. */ }
+    try { overwritten = fs.lookupPath(newPath, { follow: false }).node; } catch { /* Target does not exist yet. */ }
+    originalRename(oldPath, newPath);
+    if (overwritten && overwritten !== oldNode) {
+      fs.hashRemoveNode(overwritten);
+    }
+  };
+  fs.__j2meRenamePatched = true;
+}
+
+export async function detectManifestViewport(jarBytes) {
+  try {
+    const manifestText = await extractJarManifest(jarBytes);
+    if (!manifestText) return null;
+    const headers = parseManifestHeaders(manifestText);
+    const explicit = parseDisplaySize(headers.get("nokia-midlet-original-display-size")) ??
+      parseDisplaySize(headers.get("nokia-midlet-target-display-size"));
+    const isS60Touch = headers.has("nokia-midlet-on-screen-keypad");
+    const orientation = (headers.get("nokia-midlet-app-orientation") ?? "").trim().toLowerCase();
+    let width = explicit?.width ?? (isS60Touch ? 360 : null);
+    let height = explicit?.height ?? (isS60Touch ? 640 : null);
+    if (orientation === "landscape") {
+      if (width === null || height === null) {
+        width = 320;
+        height = 240;
+      } else if (width < height) {
+        [width, height] = [height, width];
+      }
+    } else if (orientation === "portrait" && width !== null && height !== null && width > height) {
+      [width, height] = [height, width];
+    }
+    return width !== null && height !== null && validViewport({ width, height })
+      ? { width, height }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function extractJarManifest(bytes) {
+  if (!validJar(bytes) || bytes.byteLength < 22) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const minEocd = Math.max(0, bytes.byteLength - 65557);
+  let eocd = -1;
+  for (let pos = bytes.byteLength - 22; pos >= minEocd; pos -= 1) {
+    if (view.getUint32(pos, true) === 0x06054b50 &&
+      pos + 22 + view.getUint16(pos + 20, true) === bytes.byteLength) {
+      eocd = pos;
+      break;
+    }
+  }
+  if (eocd < 0) return null;
+  const cdSize = view.getUint32(eocd + 12, true);
+  const cdOffset = view.getUint32(eocd + 16, true);
+  if (cdOffset + cdSize > bytes.byteLength) return null;
+  const decoder = new TextDecoder("utf-8");
+  let cursor = cdOffset;
+  const cdEnd = cdOffset + cdSize;
+  while (cursor + 46 <= cdEnd) {
+    if (view.getUint32(cursor, true) !== 0x02014b50) break;
+    const method = view.getUint16(cursor + 10, true);
+    const compressedSize = view.getUint32(cursor + 20, true);
+    const uncompressedSize = view.getUint32(cursor + 24, true);
+    const nameLen = view.getUint16(cursor + 28, true);
+    const extraLen = view.getUint16(cursor + 30, true);
+    const commentLen = view.getUint16(cursor + 32, true);
+    const localOffset = view.getUint32(cursor + 42, true);
+    const nameEnd = cursor + 46 + nameLen;
+    if (nameEnd > cdEnd) break;
+    const entryName = decoder.decode(bytes.subarray(cursor + 46, nameEnd));
+    if (entryName.toUpperCase() === "META-INF/MANIFEST.MF") {
+      if (compressedSize > 256 * 1024 || uncompressedSize > 256 * 1024) return null;
+      if (localOffset + 30 > bytes.byteLength || view.getUint32(localOffset, true) !== 0x04034b50) return null;
+      const lfNameLen = view.getUint16(localOffset + 26, true);
+      const lfExtraLen = view.getUint16(localOffset + 28, true);
+      const dataStart = localOffset + 30 + lfNameLen + lfExtraLen;
+      const dataEnd = dataStart + compressedSize;
+      if (dataEnd > bytes.byteLength) return null;
+      const raw = bytes.subarray(dataStart, dataEnd);
+      if (method === 0) return decoder.decode(raw);
+      if (method === 8 && typeof DecompressionStream === "function") {
+        const inflated = await new Response(
+          new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate-raw"))
+        ).arrayBuffer();
+        return decoder.decode(new Uint8Array(inflated));
+      }
+      return null;
+    }
+    cursor = nameEnd + extraLen + commentLen;
+  }
+  return null;
+}
+
+function parseManifestHeaders(text) {
+  const unfolded = text.replace(/\r\n/gu, "\n").replace(/\n /gu, "");
+  const headers = new Map();
+  for (const line of unfolded.split("\n")) {
+    const colon = line.indexOf(":");
+    if (colon <= 0) continue;
+    const key = line.slice(0, colon).trim().toLowerCase();
+    const value = line.slice(colon + 1).trim();
+    if (key && !headers.has(key)) headers.set(key, value);
+  }
+  return headers;
+}
+
+function parseDisplaySize(raw) {
+  if (!raw) return null;
+  const match = /^\s*(\d+)\s*[,xX]\s*(\d+)\s*$/u.exec(raw);
+  if (!match) return null;
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  return validViewport({ width, height }) ? { width, height } : null;
+}
+
 function validJar(bytes) {
   return bytes.byteLength >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b &&
     (bytes[2] === 0x03 && bytes[3] === 0x04 || bytes[2] === 0x05 && bytes[3] === 0x06 ||
@@ -936,7 +1220,7 @@ function browserSupported(frameWindow) {
 function validStorage(value) { return value === "BROWSER" || value === "HOST"; }
 function validViewport(value) {
   return value && Number.isSafeInteger(value.width) && Number.isSafeInteger(value.height) &&
-    value.width > 0 && value.width <= 240 && value.height > 0 && value.height <= 320;
+    value.width > 0 && value.width <= 4096 && value.height > 0 && value.height <= 4096;
 }
 function validDigest(value) { return typeof value === "string" && /^[a-f0-9]{64}$/iu.test(value); }
 function boundedText(value, maximum) { return typeof value === "string" && value.length > 0 && value.length <= maximum; }

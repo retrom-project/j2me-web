@@ -19,7 +19,7 @@ export class LcdPresenter {
     if (!s.source.width || !s.source.height) return false;
     try {
       if (frame !== this.frame) {
-        const logical = s.staging.getContext("2d", { alpha: false, willReadFrequently: true });
+        const logical = s.staging.getContext("2d", { alpha: false });
         if (!logical) return false;
         logical.drawImage(s.source, 2, 32, viewport.width, viewport.height,
           0, 0, viewport.width, viewport.height);
@@ -31,10 +31,22 @@ export class LcdPresenter {
       if (!output) return false;
       if (s.scalingMode === "SCALE2X") {
         const logical = s.staging.getContext("2d");
+        if (!logical) return false;
         const input = logical.getImageData(0, 0, viewport.width, viewport.height);
-        scale2xPixels(new Uint32Array(input.data.buffer), viewport.width, viewport.height, s.scaledPixels);
-        s.scaledImage ??= output.createImageData(viewport.width * 2, viewport.height * 2);
-        new Uint32Array(s.scaledImage.data.buffer).set(s.scaledPixels);
+        const scaledWidth = viewport.width * 2;
+        const scaledHeight = viewport.height * 2;
+        if (!s.scaledImage ||
+          (s.scaledImage.width !== undefined && s.scaledImage.width !== scaledWidth) ||
+          (s.scaledImage.height !== undefined && s.scaledImage.height !== scaledHeight) ||
+          s.scaledImage.data.byteLength !== scaledWidth * scaledHeight * 4) {
+          s.scaledImage = output.createImageData(scaledWidth, scaledHeight);
+        }
+        scale2xPixels(
+          new Uint32Array(input.data.buffer, input.data.byteOffset, input.data.byteLength >>> 2),
+          viewport.width,
+          viewport.height,
+          new Uint32Array(s.scaledImage.data.buffer, s.scaledImage.data.byteOffset, s.scaledImage.data.byteLength >>> 2)
+        );
         output.putImageData(s.scaledImage, 0, 0);
       } else {
         output.drawImage(s.staging, 0, 0, viewport.width, viewport.height,

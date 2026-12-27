@@ -2,20 +2,42 @@ import { assertCompleteRmsTree } from "./rms-storage.js";
 
 const blocked = (blocker) => ({ available: false, blocker });
 const copy = (files) => files.map(({ path, bytes }) => ({ path, bytes: bytes.slice() }));
-const equal = (a, b) => a !== null && b !== null && a.length === b.length && a.every((file, i) =>
-  file.path === b[i].path && file.bytes.length === b[i].bytes.length &&
-  file.bytes.every((byte, j) => byte === b[i].bytes[j]));
+
+function bytesEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function equal(a, b) {
+  if (a === b) return a !== null;
+  if (a === null || b === null || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].path !== b[i].path || !bytesEqual(a[i].bytes, b[i].bytes)) return false;
+  }
+  return true;
+}
 
 export class RmsSaveTracker {
   constructor(_digest, restored = []) {
     this.baseline = copy(this.records(restored));
     this.candidate = null;
     this.tree = null;
+    this.lastFilesRef = null;
+    this.lastRecords = null;
+    this.lastMatchesBaseline = false;
     this.changedAt = 0;
     this.revision = 0;
   }
 
   observe(files, now) {
+    if (this.lastFilesRef !== null && files === this.lastFilesRef && this.tree !== null) {
+      if (this.lastMatchesBaseline) return blocked(this.lastRecords.length ? "UNCHANGED" : "NO_SAVE");
+      if (now - this.changedAt < 1500) return blocked("BUSY");
+      return { available: true, blocker: null, revision: String(this.revision) };
+    }
     let records;
     try { records = this.records(files); }
     catch { return this.invalidate(); }
@@ -27,17 +49,28 @@ export class RmsSaveTracker {
       this.candidate = copy(records);
       this.revision++;
     }
-    if (equal(this.baseline, records)) return blocked(records.length ? "UNCHANGED" : "NO_SAVE");
+    this.lastFilesRef = files;
+    this.lastRecords = records;
+    this.lastMatchesBaseline = equal(this.baseline, records);
+    if (this.lastMatchesBaseline) return blocked(records.length ? "UNCHANGED" : "NO_SAVE");
     if (now - this.changedAt < 1500) return blocked("BUSY");
     return { available: true, blocker: null, revision: String(this.revision) };
   }
 
   invalidate() {
     this.tree = null;
+    this.lastFilesRef = null;
+    this.lastRecords = null;
+    this.lastMatchesBaseline = false;
     return blocked("BUSY");
   }
 
-  acknowledge(files) { this.baseline = copy(this.records(files)); }
+  acknowledge(files) {
+    this.baseline = copy(this.records(files));
+    this.lastFilesRef = null;
+    this.lastRecords = null;
+    this.lastMatchesBaseline = false;
+  }
 
   records(files) {
     assertCompleteRmsTree(files);

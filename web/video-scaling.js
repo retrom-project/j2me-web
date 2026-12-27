@@ -27,16 +27,21 @@ export function scale2xPixels(source, width, height, output = new Uint32Array(wi
     source.length < width * height || output.length < width * height * 4) {
     throw new TypeError("J2ME_SCALE2X_INPUT_INVALID");
   }
-  const pixel = (x, y) => source[Math.max(0, Math.min(height - 1, y)) * width +
-    Math.max(0, Math.min(width - 1, x))];
   const outputWidth = width * 2;
+  const maxY = height - 1;
+  const maxX = width - 1;
   for (let y = 0; y < height; y += 1) {
+    const row = y * width;
+    const topRow = (y > 0 ? y - 1 : 0) * width;
+    const bottomRow = (y < maxY ? y + 1 : maxY) * width;
+    const outRow0 = y * 2 * outputWidth;
+    const outRow1 = outRow0 + outputWidth;
     for (let x = 0; x < width; x += 1) {
-      const center = pixel(x, y);
-      const top = pixel(x, y - 1);
-      const left = pixel(x - 1, y);
-      const right = pixel(x + 1, y);
-      const bottom = pixel(x, y + 1);
+      const center = source[row + x];
+      const top = source[topRow + x];
+      const bottom = source[bottomRow + x];
+      const left = source[row + (x > 0 ? x - 1 : 0)];
+      const right = source[row + (x < maxX ? x + 1 : maxX)];
       let topLeft = center;
       let topRight = center;
       let bottomLeft = center;
@@ -47,11 +52,11 @@ export function scale2xPixels(source, width, height, output = new Uint32Array(wi
         if (left === bottom) bottomLeft = left;
         if (bottom === right) bottomRight = right;
       }
-      const offset = y * 2 * outputWidth + x * 2;
-      output[offset] = topLeft;
-      output[offset + 1] = topRight;
-      output[offset + outputWidth] = bottomLeft;
-      output[offset + outputWidth + 1] = bottomRight;
+      const ox = x * 2;
+      output[outRow0 + ox] = topLeft;
+      output[outRow0 + ox + 1] = topRight;
+      output[outRow1 + ox] = bottomLeft;
+      output[outRow1 + ox + 1] = bottomRight;
     }
   }
   return output;

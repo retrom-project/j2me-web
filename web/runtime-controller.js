@@ -47,13 +47,27 @@ export class GameRuntimeController {
       this.startAvailabilityPolling();
       this.emit({ type: "READY" });
     } catch (error) {
-      if (!exitHasStarted(this.state)) await this.fail(error);
+      if (!exitHasStarted(this.state)) {
+        const failing = this.fail(error);
+        finishLoading();
+        await failing;
+      }
       throw stableError(error);
     } finally { finishLoading(); }
   }
 
-  pause() { return this.enqueue(() => this.performPause()); }
-  resume() { return this.enqueue(() => this.performResume()); }
+  pause() {
+    return this.enqueue(() => this.performPause()).catch(async (error) => {
+      await this.failurePromise;
+      throw error;
+    });
+  }
+  resume() {
+    return this.enqueue(() => this.performResume()).catch(async (error) => {
+      await this.failurePromise;
+      throw error;
+    });
+  }
   checkpoint() { return this.enqueue(() => this.performCheckpoint()); }
   acknowledgeCheckpoint(payload) {
     return this.enqueue(async () => {
@@ -64,13 +78,15 @@ export class GameRuntimeController {
     });
   }
 
-  async screenshot() {
-    this.requireCapability("screenshot");
-    this.requireActiveState();
-    const screenshot = await this.requireAdapter().screenshot();
-    this.requireActiveState();
-    if (!(screenshot instanceof Blob) || !screenshot.size) throw new Error("PLAYER_SCREENSHOT_UNAVAILABLE");
-    return screenshot;
+  screenshot() {
+    return this.enqueue(async () => {
+      this.requireCapability("screenshot");
+      this.requireActiveState();
+      const screenshot = await this.requireAdapter().screenshot();
+      this.requireActiveState();
+      if (!(screenshot instanceof Blob) || !screenshot.size) throw new Error("PLAYER_SCREENSHOT_UNAVAILABLE");
+      return screenshot;
+    });
   }
 
   exit() {
@@ -111,19 +127,24 @@ export class GameRuntimeController {
   }
 
   setVolume(value) {
-    if (!this.capabilities.volume || !this.adapter?.setVolume) throw new Error("RUNTIME_OPERATION_UNSUPPORTED");
+    this.requireCapability("volume");
+    this.requireActiveState();
+    if (!this.adapter?.setVolume) throw new Error("RUNTIME_OPERATION_UNSUPPORTED");
     if (!Number.isFinite(value) || value < 0 || value > 1) throw new Error("RUNTIME_VOLUME_INVALID");
     this.adapter.setVolume(value);
   }
 
-  setInput(action, pressed) {
+  setInput(action, pressed, options) {
     this.requireCapability("virtualKeyInput");
     this.requireActiveState();
-    if (!this.capabilities.virtualKeyActions?.includes(action) || typeof pressed !== "boolean") {
+    if (!this.capabilities.virtualKeyActions?.includes(action) || typeof pressed !== "boolean" ||
+      (options !== undefined && (typeof options !== "object" || options === null ||
+        (options.repeat !== undefined && typeof options.repeat !== "boolean")))) {
       throw new Error("J2ME_INPUT_INVALID");
     }
     if (this.state === "PAUSED") return;
-    this.requireAdapter().setInput(action, pressed);
+    if (options !== undefined) this.requireAdapter().setInput(action, pressed, options);
+    else this.requireAdapter().setInput(action, pressed);
   }
 
   unlockAudio() {
@@ -248,7 +269,7 @@ export class GameRuntimeController {
       this.assertOperationActive(expected);
       this.transition(next);
     } catch (error) {
-      if (!exitHasStarted(this.state)) await this.fail(error);
+      if (!exitHasStarted(this.state)) void this.fail(error);
       throw stableError(error);
     }
   }
@@ -282,9 +303,11 @@ export class GameRuntimeController {
     if (exitHasStarted(this.state)) return;
     this.stopAvailabilityPolling();
     this.loadingAbort.abort();
+    if (this.state !== "FAILED" && this.state !== "EXITED") this.transition("FAILED");
+    await this.loadingSettled;
+    await this.operationTail;
     const adapter = this.adapter;
     this.adapter = null;
-    if (this.state !== "FAILED" && this.state !== "EXITED") this.transition("FAILED");
     try { await adapter?.exit(); } catch { /* Preserve the original failure. */ }
     this.emit({ type: "FATAL_ERROR", code: stableError(error).message,
       ...(typeof error?.cause?.message === "string" ? {reason: error.cause.message.slice(-1000)} : {}) });

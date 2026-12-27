@@ -30,7 +30,7 @@ test("held virtual keys repeat after the configured delay without losing held st
   let beginRepeating;
   let repeat;
   const state = new VirtualKeyState({
-    dispatch: (action, pressed) => events.push([action, pressed]),
+    dispatch: (action, pressed, options) => events.push(options?.repeat ? [action, pressed, "repeat"] : [action, pressed]),
     repeatDelayMs: 400,
     repeatIntervalMs: 70,
     setTimeout: (callback, delay) => { assert.equal(delay, 400); beginRepeating = callback; return 1; },
@@ -45,8 +45,8 @@ test("held virtual keys repeat after the configured delay without losing held st
   state.release(1);
   assert.deepEqual(events, [
     ["SOFT_LEFT", true],
-    ["SOFT_LEFT", false], ["SOFT_LEFT", true],
-    ["SOFT_LEFT", false], ["SOFT_LEFT", true],
+    ["SOFT_LEFT", true, "repeat"],
+    ["SOFT_LEFT", true, "repeat"],
     ["SOFT_LEFT", false]
   ]);
 });

@@ -105,3 +105,31 @@ test("audio buffers cross host and frame JavaScript realms", async () => {
   try { assert.equal((await transcoder.transcode(runInNewContext("new ArrayBuffer(4)"))).byteLength, 44); }
   finally { transcoder.close(); }
 });
+
+test("compileStreaming failure falls back to WebAssembly.compile(arrayBuffer)", async () => {
+  let compiledBytes = 0;
+  class Worker {
+    addEventListener(type, listener) { if (type === "message") this.receive = listener; }
+    postMessage(message) {
+      queueMicrotask(() => this.receive({ data: { replyFor: message.id,
+        value: message.cmd === "init" ? true : new ArrayBuffer(44) } }));
+    }
+    terminate() {}
+  }
+  const transcoder = createAudioTranscoder("https://runtime.example/v1/", {
+    Worker,
+    fetch: async () => ({
+      ok: true,
+      clone() { return this; },
+      arrayBuffer: async () => new Uint8Array([0, 97, 115, 109]).buffer
+    }),
+    WebAssembly: {
+      compileStreaming: async () => { throw new TypeError("bad mime"); },
+      compile: async (buf) => { compiledBytes = buf.byteLength; return { fallback: true }; }
+    }
+  });
+  try {
+    assert.equal((await transcoder.transcode(new ArrayBuffer(4))).byteLength, 44);
+    assert.equal(compiledBytes, 4);
+  } finally { transcoder.close(); }
+});

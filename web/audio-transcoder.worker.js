@@ -23,11 +23,16 @@ self.onmessage = async (event) => {
 };
 
 async function createGlue(module) {
-  const instance = await createFfmpegAudioTranscoder({
-    instantiateWasm(imports, receiveInstance) {
-      WebAssembly.instantiate(module, imports).then((result) => receiveInstance(result, module));
-      return {};
-    }
+  const instance = await new Promise((resolve, reject) => {
+    createFfmpegAudioTranscoder({
+      instantiateWasm(imports, receiveInstance) {
+        WebAssembly.instantiate(module, imports).then(
+          (result) => receiveInstance(result, module),
+          (error) => reject(error)
+        );
+        return {};
+      }
+    }).then(resolve, reject);
   });
   const required = ["_malloc", "_free", "_transcode", "_ob_get_data", "_ob_get_size", "_ob_free"];
   if (required.some((name) => typeof instance[name] !== "function")) {
