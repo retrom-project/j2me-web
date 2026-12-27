@@ -206,6 +206,30 @@ test("detectManifestViewport parses standard Nokia/J2ME display and orientation 
     )),
     { width: 240, height: 320 }
   );
+  assert.deepEqual(
+    await detectManifestViewport(buildStoredJar(
+      "Manifest-Version: 1.0\r\nGlu-Screen-Mode: landscape\r\nLGE-MIDlet-TargetLCD-Width: 240\r\nLGE-MIDlet-TargetLCD-Height: 320\r\n"
+    )),
+    { width: 320, height: 240 }
+  );
+  assert.deepEqual(
+    await detectManifestViewport(buildStoredJar(
+      "Manifest-Version: 1.0\r\nLGE-MIDlet-TargetLCD-Width: 320\r\nLGE-MIDlet-TargetLCD-Height: 240\r\n"
+    )),
+    { width: 320, height: 240 }
+  );
+  assert.deepEqual(
+    await detectManifestViewport(buildStoredJar(
+      "Manifest-Version: 1.0\r\nGlu-Screen-Mode: landscape\r\n"
+    )),
+    { width: 320, height: 240 }
+  );
+  assert.deepEqual(
+    await detectManifestViewport(buildStoredJar(
+      "Manifest-Version: 1.0\r\nNokia-MIDlet-On-Screen-Keypad: no\r\nLGE-MIDlet-TargetLCD-Width: 240\r\nLGE-MIDlet-TargetLCD-Height: 320\r\n"
+    )),
+    { width: 360, height: 640 }
+  );
 });
 
 test("rmsMetadataSignature distinguishes same-millisecond same-size inode replacements", () => {

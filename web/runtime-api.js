@@ -1089,10 +1089,25 @@ export async function detectManifestViewport(jarBytes) {
     const manifestText = await extractJarManifest(jarBytes);
     if (!manifestText) return null;
     const headers = parseManifestHeaders(manifestText);
-    const explicit = parseDisplaySize(headers.get("nokia-midlet-original-display-size")) ??
+    const nokiaExplicit = parseDisplaySize(headers.get("nokia-midlet-original-display-size")) ??
       parseDisplaySize(headers.get("nokia-midlet-target-display-size"));
     const isS60Touch = headers.has("nokia-midlet-on-screen-keypad");
-    const orientation = (headers.get("nokia-midlet-app-orientation") ?? "").trim().toLowerCase();
+    const lgeExplicit = parseDimensionPair(
+      headers.get("lge-midlet-targetlcd-width") ?? headers.get("lge-midlet-width"),
+      headers.get("lge-midlet-targetlcd-height") ?? headers.get("lge-midlet-height")
+    );
+    const genericExplicit = parseDisplaySize(
+      headers.get("midlet-screen-size") ?? headers.get("midlet-screensize") ?? headers.get("semc-screen-size")
+    );
+    const explicit = nokiaExplicit ?? (isS60Touch ? null : (lgeExplicit ?? genericExplicit));
+    const orientation = (
+      headers.get("nokia-midlet-app-orientation") ??
+      headers.get("glu-screen-mode") ??
+      headers.get("midlet-screenmode") ??
+      headers.get("midlet-screen-orientation") ??
+      headers.get("midlet-orientation") ??
+      ""
+    ).trim().toLowerCase();
     let width = explicit?.width ?? (isS60Touch ? 360 : null);
     let height = explicit?.height ?? (isS60Touch ? 640 : null);
     if (orientation === "landscape") {
@@ -1186,6 +1201,14 @@ function parseDisplaySize(raw) {
   if (!match) return null;
   const width = Number(match[1]);
   const height = Number(match[2]);
+  return validViewport({ width, height }) ? { width, height } : null;
+}
+
+function parseDimensionPair(rawWidth, rawHeight) {
+  if (!rawWidth || !rawHeight) return null;
+  if (!/^\s*\d+\s*$/u.test(rawWidth) || !/^\s*\d+\s*$/u.test(rawHeight)) return null;
+  const width = Number(rawWidth);
+  const height = Number(rawHeight);
   return validViewport({ width, height }) ? { width, height } : null;
 }
 
