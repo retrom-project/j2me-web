@@ -106,6 +106,12 @@ try {
     sizeBytes: bytes.byteLength
   }));
   const archiveStat = await stat(archivePath);
+  const buildScript = await readFile(join(projectRoot, "scripts/build-runtime.sh"), "utf8");
+  const pinnedCommit = (name) => {
+    const match = new RegExp(`^${name}="(?:\\$\\{${name}:-)?([a-f0-9]{40})\\}?"$`, "mu").exec(buildScript);
+    if (!match) throw new Error(`Missing pinned commit ${name} in scripts/build-runtime.sh`);
+    return match[1];
+  };
   const metadata = {
     adapterAbi: "j2me-rms",
     artifact: {
@@ -123,10 +129,10 @@ try {
     repository: "https://github.com/retrom-project/j2me-web",
     schemaVersion: 2,
     sourceCommits: {
-      freej2meOnMinijvm: "dbadb72b6ca4afde8b4790c77cfebd855070d20f",
-      freej2mePlus: "e2b4ddff0476f90b5fe33474b66c5ad681e654e7",
-      ffmpeg: "db69d06eeeab4f46da15030a80d539efb4503ca8",
-      miniJVM: "b335244aaa1f918c00af5bd025f7bec25f6b5e60"
+      freej2meOnMinijvm: pinnedCommit("FREEJ2ME_COMMIT"),
+      freej2mePlus: pinnedCommit("FREEJ2ME_PLUS_COMMIT"),
+      ffmpeg: pinnedCommit("FFMPEG_COMMIT"),
+      miniJVM: pinnedCommit("MINIJVM_COMMIT")
     },
     tag
   };

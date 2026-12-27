@@ -19,7 +19,7 @@ export class LcdPresenter {
     if (!s.source.width || !s.source.height) return false;
     try {
       if (frame !== this.frame) {
-        const logical = s.staging.getContext("2d", { alpha: false, willReadFrequently: true });
+        const logical = s.staging.getContext("2d", { alpha: false });
         if (!logical) return false;
         logical.drawImage(s.source, 2, 32, viewport.width, viewport.height,
           0, 0, viewport.width, viewport.height);

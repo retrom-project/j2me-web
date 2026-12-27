@@ -232,3 +232,39 @@ test("startup choices stay LOADING, validate replies and cancel without READY", 
   await rejected;
   assert.equal(cancelled.getState(), "EXITED");
 });
+
+test("setVolume requires active state and screenshot serializes behind checkpoint", async () => {
+  const order = [];
+  let finishCheckpoint;
+  const volCaps = { ...capabilities, volume: true };
+  let appliedVolume = null;
+  const adapter = adapterFixture({
+    setVolume: (v) => { appliedVolume = v; },
+    checkpoint: () => new Promise((resolve) => {
+      order.push("checkpoint:start");
+      finishCheckpoint = () => {
+        order.push("checkpoint:end");
+        resolve({ bytes: Uint8Array.of(1, 2, 3), format: "j2me-rms-bundle-v1" });
+      };
+    }),
+    screenshot: async () => {
+      order.push("screenshot");
+      return new Blob([Uint8Array.of(1)], { type: "image/png" });
+    }
+  });
+  const runtime = new GameRuntimeController(async () => adapter, volCaps);
+  assert.throws(() => runtime.setVolume(0.5), /RUNTIME_INVALID_STATE/u);
+  await runtime.mount({});
+  try {
+    runtime.setVolume(0.5);
+    assert.equal(appliedVolume, 0.5);
+    const cp = runtime.checkpoint();
+    const shot = runtime.screenshot();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(order, ["checkpoint:start"]);
+    finishCheckpoint();
+    await Promise.all([cp, shot]);
+    assert.deepEqual(order, ["checkpoint:start", "checkpoint:end", "screenshot"]);
+  } finally { await runtime.exit(); }
+  assert.throws(() => runtime.setVolume(0.2), /RUNTIME_INVALID_STATE/u);
+});

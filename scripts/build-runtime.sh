@@ -143,7 +143,18 @@ mkdir -p "$DIST/lib"
 
 compile_jar "$MINI/minijvm/java/src/main" "$DIST/lib/minijvm_rt.jar" . . /build/classes/minijvm
 compile_jar "$MINI/desktop/glfw_gui/java/src/main" "$DIST/lib/glfw_gui.jar" "$DIST/lib/minijvm_rt.jar" . /build/classes/glfw
-compile_jar "$MINI/extlib/xgui/src/main" "$DIST/lib/xgui.jar" "$DIST/lib/minijvm_rt.jar" "$DIST/lib/glfw_gui.jar" /build/classes/xgui
+# Strip the 13 MB desktop XGUI Noto CJK TTF from xgui.jar before packaging:
+# J2ME games render all text (including CJK) through BitmapFont (/12txt.fnt).
+mkdir -p /build/classes/xgui
+find "$MINI/extlib/xgui/src/main/java" -name "*.java" -print > /build/classes/xgui/sources.txt
+javac -source 8 -target 8 -encoding UTF-8 \
+  -bootclasspath "$DIST/lib/minijvm_rt.jar" -cp "$DIST/lib/glfw_gui.jar" \
+  -d /build/classes/xgui @/build/classes/xgui/sources.txt
+if [[ -d "$MINI/extlib/xgui/src/main/resource" ]]; then
+  cp -R "$MINI/extlib/xgui/src/main/resource/." /build/classes/xgui/
+  rm -f /build/classes/xgui/res/NotoEmoji+NotoSansCJKSC-Regular.ttf
+fi
+jar cf "$DIST/lib/xgui.jar" -C /build/classes/xgui .
 mkdir -p /build/classes/xgui-tests
 javac -source 8 -target 8 -encoding UTF-8 \
   -bootclasspath "$DIST/lib/minijvm_rt.jar" \
@@ -253,6 +264,9 @@ java -cp /build/classes/freej2me-plus javax.microedition.rms.RecordStoreStorageT
 java -Djava.awt.headless=true -cp /build/classes/freej2me-plus org.recompile.mobile.MiniJvmRecordStoreTest /build/lifecycle.jar
 mkdir -p /build/classes/vm-tests
 javac -source 8 -target 8 -d /build/classes/vm-tests "$MINI/minijvm/test/java/ClassInitializationTest.java" "$MINI/minijvm/test/java/ClassInitializationReentryTest.java"
+# freej2me-plus.jar is already embedded inside freej2meonminijvm.jar as lib/freej2me.jar;
+# remove the duplicate top-level copy before preloading /build/dist into runtime.data.
+rm -f "$DIST/lib/freej2me-plus.jar"
 '
 
 echo "[2/4] Compiling miniJVM to WebAssembly"
@@ -282,7 +296,7 @@ emcc -O3 -msimd128 -o /build/wasm/runtime.js \
   "${vm_sources[@]}" "${gui_sources[@]}" \
   --preload-file /build/dist@/ \
   -pthread -lm -ldl -lglfw3 -lidbfs.js \
-  -s USE_PTHREADS=1 -s PTHREAD_POOL_SIZE=8 \
+  -s USE_PTHREADS=1 -s PTHREAD_POOL_SIZE=10 \
   -s USE_WEBGL2=1 -s USE_GLFW=3 -s MIN_WEBGL_VERSION=2 -s MAX_WEBGL_VERSION=2 \
   -s INITIAL_MEMORY=134217728 -s ALLOW_MEMORY_GROWTH=1 \
   -s FORCE_FILESYSTEM=1 -s EXIT_RUNTIME=0 \

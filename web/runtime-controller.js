@@ -47,7 +47,11 @@ export class GameRuntimeController {
       this.startAvailabilityPolling();
       this.emit({ type: "READY" });
     } catch (error) {
-      if (!exitHasStarted(this.state)) await this.fail(error);
+      if (!exitHasStarted(this.state)) {
+        const failing = this.fail(error, { waitForLoading: false });
+        finishLoading();
+        await failing;
+      }
       throw stableError(error);
     } finally { finishLoading(); }
   }
@@ -64,13 +68,15 @@ export class GameRuntimeController {
     });
   }
 
-  async screenshot() {
-    this.requireCapability("screenshot");
-    this.requireActiveState();
-    const screenshot = await this.requireAdapter().screenshot();
-    this.requireActiveState();
-    if (!(screenshot instanceof Blob) || !screenshot.size) throw new Error("PLAYER_SCREENSHOT_UNAVAILABLE");
-    return screenshot;
+  screenshot() {
+    return this.enqueue(async () => {
+      this.requireCapability("screenshot");
+      this.requireActiveState();
+      const screenshot = await this.requireAdapter().screenshot();
+      this.requireActiveState();
+      if (!(screenshot instanceof Blob) || !screenshot.size) throw new Error("PLAYER_SCREENSHOT_UNAVAILABLE");
+      return screenshot;
+    });
   }
 
   exit() {
@@ -111,7 +117,9 @@ export class GameRuntimeController {
   }
 
   setVolume(value) {
-    if (!this.capabilities.volume || !this.adapter?.setVolume) throw new Error("RUNTIME_OPERATION_UNSUPPORTED");
+    this.requireCapability("volume");
+    this.requireActiveState();
+    if (!this.adapter?.setVolume) throw new Error("RUNTIME_OPERATION_UNSUPPORTED");
     if (!Number.isFinite(value) || value < 0 || value > 1) throw new Error("RUNTIME_VOLUME_INVALID");
     this.adapter.setVolume(value);
   }
@@ -248,7 +256,7 @@ export class GameRuntimeController {
       this.assertOperationActive(expected);
       this.transition(next);
     } catch (error) {
-      if (!exitHasStarted(this.state)) await this.fail(error);
+      if (!exitHasStarted(this.state)) await this.fail(error, { waitForOperations: false });
       throw stableError(error);
     }
   }
@@ -272,19 +280,21 @@ export class GameRuntimeController {
     if (exitError) throw stableError(exitError);
   }
 
-  fail(error) {
+  fail(error, options = {}) {
     if (exitHasStarted(this.state)) return Promise.resolve();
-    this.failurePromise ??= Promise.resolve().then(() => this.performFailure(error));
+    this.failurePromise ??= Promise.resolve().then(() => this.performFailure(error, options));
     return this.failurePromise;
   }
 
-  async performFailure(error) {
+  async performFailure(error, { waitForLoading = true, waitForOperations = true } = {}) {
     if (exitHasStarted(this.state)) return;
     this.stopAvailabilityPolling();
     this.loadingAbort.abort();
+    if (this.state !== "FAILED" && this.state !== "EXITED") this.transition("FAILED");
+    if (waitForLoading) await this.loadingSettled;
+    if (waitForOperations) await this.operationTail;
     const adapter = this.adapter;
     this.adapter = null;
-    if (this.state !== "FAILED" && this.state !== "EXITED") this.transition("FAILED");
     try { await adapter?.exit(); } catch { /* Preserve the original failure. */ }
     this.emit({ type: "FATAL_ERROR", code: stableError(error).message,
       ...(typeof error?.cause?.message === "string" ? {reason: error.cause.message.slice(-1000)} : {}) });

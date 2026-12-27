@@ -96,30 +96,104 @@ static void output_write_header(OutputBuffer *output) {
     write_u32(header + 40, data_size);
 }
 
-static int append_frame(OutputBuffer *output, SwrContext **resampler, const AVFrame *frame) {
-    if (!*resampler) {
+typedef struct {
+    SwrContext *swr;
+    int input_rate;
+    int input_format;
+    AVChannelLayout input_layout;
+    int has_input_layout;
+} ResamplerState;
+
+static void resampler_state_free(ResamplerState *state) {
+    if (!state) return;
+    swr_free(&state->swr);
+    if (state->has_input_layout) {
+        av_channel_layout_uninit(&state->input_layout);
+        state->has_input_layout = 0;
+    }
+    state->input_rate = 0;
+    state->input_format = AV_SAMPLE_FMT_NONE;
+}
+
+static int flush_resampler(OutputBuffer *output, ResamplerState *state) {
+    if (!state || !state->swr || output->channels <= 0 || output->sample_rate <= 0) return 1;
+    int64_t delay = swr_get_delay(state->swr, state->input_rate > 0 ? state->input_rate : output->sample_rate);
+    int64_t samples = av_rescale_rnd(delay, output->sample_rate,
+                                     state->input_rate > 0 ? state->input_rate : output->sample_rate,
+                                     AV_ROUND_UP);
+    if (samples <= 0) samples = 256;
+    int64_t frame_bytes = (int64_t) output->channels * 2;
+    if (samples > (MAX_OUTPUT_BYTES - output->size) / frame_bytes) return 0;
+    int bytes = (int) (samples * frame_bytes);
+    if (!output_reserve(output, bytes)) return 0;
+    uint8_t *target = output->data + output->size;
+    int written = swr_convert(state->swr, &target, (int) samples, NULL, 0);
+    if (written < 0) return 0;
+    output->size += written * output->channels * 2;
+    return 1;
+}
+
+static int append_frame(OutputBuffer *output, ResamplerState *state,
+                        const AVCodecContext *decoder, const AVFrame *frame) {
+    int in_rate = frame->sample_rate > 0
+        ? frame->sample_rate
+        : (decoder && decoder->sample_rate > 0 ? decoder->sample_rate : 44100);
+    if (in_rate <= 0 || frame->nb_samples <= 0) return 1;
+    AVChannelLayout in_layout = { 0 };
+    if (frame->ch_layout.nb_channels > 0) {
+        if (av_channel_layout_copy(&in_layout, &frame->ch_layout) < 0) return 0;
+    } else if (decoder && decoder->ch_layout.nb_channels > 0) {
+        if (av_channel_layout_copy(&in_layout, &decoder->ch_layout) < 0) return 0;
+    } else {
+        av_channel_layout_default(&in_layout, 1);
+    }
+
+    int need_reconfig = !state->swr ||
+        state->input_rate != in_rate ||
+        state->input_format != frame->format ||
+        !state->has_input_layout ||
+        av_channel_layout_compare(&state->input_layout, &in_layout) != 0;
+
+    if (need_reconfig) {
+        if (state->swr && !flush_resampler(output, state)) {
+            av_channel_layout_uninit(&in_layout);
+            return 0;
+        }
+        resampler_state_free(state);
+        int channels = output->channels > 0 ? output->channels : (in_layout.nb_channels > 1 ? 2 : 1);
+        int out_rate = output->sample_rate > 0 ? output->sample_rate : in_rate;
         AVChannelLayout output_layout;
-        int channels = frame->ch_layout.nb_channels > 1 ? 2 : 1;
-        int rate = frame->sample_rate > 0 ? frame->sample_rate : 44100;
         av_channel_layout_default(&output_layout, channels);
-        if (swr_alloc_set_opts2(resampler, &output_layout, AV_SAMPLE_FMT_S16, rate,
-                                &frame->ch_layout, (enum AVSampleFormat) frame->format,
-                                rate, 0, NULL) < 0 || swr_init(*resampler) < 0) {
+        if (swr_alloc_set_opts2(&state->swr, &output_layout, AV_SAMPLE_FMT_S16, out_rate,
+                                &in_layout, (enum AVSampleFormat) frame->format,
+                                in_rate, 0, NULL) < 0 || swr_init(state->swr) < 0) {
             av_channel_layout_uninit(&output_layout);
+            av_channel_layout_uninit(&in_layout);
             return 0;
         }
         av_channel_layout_uninit(&output_layout);
+        if (av_channel_layout_copy(&state->input_layout, &in_layout) < 0) {
+            av_channel_layout_uninit(&in_layout);
+            return 0;
+        }
+        state->has_input_layout = 1;
+        state->input_rate = in_rate;
+        state->input_format = frame->format;
         output->channels = channels;
-        output->sample_rate = rate;
+        output->sample_rate = out_rate;
     }
+    av_channel_layout_uninit(&in_layout);
 
-    int64_t delay = swr_get_delay(*resampler, output->sample_rate);
-    int samples = (int) av_rescale_rnd(delay + frame->nb_samples, output->sample_rate,
-                                       frame->sample_rate, AV_ROUND_UP);
-    int bytes = samples * output->channels * 2;
+    int64_t delay = swr_get_delay(state->swr, in_rate);
+    int64_t samples = av_rescale_rnd(delay + frame->nb_samples, output->sample_rate,
+                                     in_rate, AV_ROUND_UP);
+    if (samples <= 0) return 1;
+    int64_t frame_bytes = (int64_t) output->channels * 2;
+    if (samples > (MAX_OUTPUT_BYTES - output->size) / frame_bytes) return 0;
+    int bytes = (int) (samples * frame_bytes);
     if (!output_reserve(output, bytes)) return 0;
     uint8_t *target = output->data + output->size;
-    int written = swr_convert(*resampler, &target, samples,
+    int written = swr_convert(state->swr, &target, (int) samples,
                               (const uint8_t **) frame->extended_data, frame->nb_samples);
     if (written < 0) return 0;
     output->size += written * output->channels * 2;
@@ -127,12 +201,12 @@ static int append_frame(OutputBuffer *output, SwrContext **resampler, const AVFr
 }
 
 static int receive_frames(AVCodecContext *decoder, AVFrame *frame,
-                          OutputBuffer *output, SwrContext **resampler) {
+                          OutputBuffer *output, ResamplerState *state) {
     for (;;) {
         int status = avcodec_receive_frame(decoder, frame);
         if (status == AVERROR(EAGAIN) || status == AVERROR_EOF) return 1;
         if (status < 0) return 0;
-        int appended = append_frame(output, resampler, frame);
+        int appended = append_frame(output, state, decoder, frame);
         av_frame_unref(frame);
         if (!appended) return 0;
     }
@@ -148,7 +222,7 @@ OutputBuffer *transcode(const uint8_t *data, int size) {
     AVIOContext *io = NULL;
     AVPacket *packet = NULL;
     AVFrame *frame = NULL;
-    SwrContext *resampler = NULL;
+    ResamplerState resampler = { NULL, 0, AV_SAMPLE_FMT_NONE, { 0 }, 0 };
     uint8_t *io_buffer = NULL;
     int ok = 0;
 
@@ -181,22 +255,30 @@ OutputBuffer *transcode(const uint8_t *data, int size) {
     if (!packet || !frame) goto cleanup;
     while (av_read_frame(format, packet) >= 0) {
         if (packet->stream_index == stream_index) {
-            if (avcodec_send_packet(decoder, packet) < 0 ||
-                !receive_frames(decoder, frame, output, &resampler)) {
+            int send_status = avcodec_send_packet(decoder, packet);
+            if (send_status < 0) {
                 av_packet_unref(packet);
+                if (output->size > WAV_HEADER_BYTES) continue;
+                goto cleanup;
+            }
+            if (!receive_frames(decoder, frame, output, &resampler)) {
+                av_packet_unref(packet);
+                if (output->size > WAV_HEADER_BYTES) continue;
                 goto cleanup;
             }
         }
         av_packet_unref(packet);
     }
-    if (avcodec_send_packet(decoder, NULL) < 0 ||
-        !receive_frames(decoder, frame, output, &resampler)) goto cleanup;
+    if (avcodec_send_packet(decoder, NULL) >= 0) {
+        (void) receive_frames(decoder, frame, output, &resampler);
+    }
+    if (!flush_resampler(output, &resampler)) goto cleanup;
     if (output->size <= WAV_HEADER_BYTES || !output->channels || !output->sample_rate) goto cleanup;
     output_write_header(output);
     ok = 1;
 
 cleanup:
-    swr_free(&resampler);
+    resampler_state_free(&resampler);
     av_frame_free(&frame);
     av_packet_free(&packet);
     avcodec_free_context(&decoder);

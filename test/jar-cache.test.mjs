@@ -49,3 +49,11 @@ test("opaque origins cannot make content loading fail", async () => {
   await f.load();
   assert.equal(f.requests(), 1);
 });
+
+test("uppercase SHA-256 digests normalize to lowercase cache hits", async () => {
+  const f = fixture();
+  f.source.sha256 = f.source.sha256.toUpperCase();
+  await f.load();
+  await f.load();
+  assert.equal(f.requests(), 1);
+});

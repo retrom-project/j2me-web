@@ -60,7 +60,21 @@ export function createAudioTranscoder(runtimeBaseUrl, environment = globalThis) 
         });
         const response = await environment.fetch(new URL("audio-transcoder.wasm", base), { signal: active.abort.signal });
         if (!response?.ok) throw new Error("J2ME_MEDIA_TRANSCODER_UNAVAILABLE");
-        const module = await environment.WebAssembly.compileStreaming(Promise.resolve(response));
+        let module;
+        if (typeof environment.WebAssembly.compileStreaming === "function") {
+          try {
+            module = await environment.WebAssembly.compileStreaming(Promise.resolve(
+              typeof response.clone === "function" ? response.clone() : response
+            ));
+          } catch (streamingError) {
+            if (typeof response.arrayBuffer !== "function" || typeof environment.WebAssembly.compile !== "function") {
+              throw streamingError;
+            }
+            module = await environment.WebAssembly.compile(await response.arrayBuffer());
+          }
+        } else {
+          module = await environment.WebAssembly.compile(await response.arrayBuffer());
+        }
         await send(active, { cmd: "init", module });
         return active;
       })()]).catch((error) => { fail(active, error); throw error; });

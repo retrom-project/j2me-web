@@ -19,7 +19,8 @@ public final class WebLauncher {
 
     public static void main(String[] args) {
         GCallBack callback = GCallBack.getInstance();
-        callback.init(960, 540);
+        int[] windowSize = resolveWindowSize();
+        callback.init(windowSize[0], windowSize[1]);
         System.out.println("[j2me-web] GLFW_READY");
 
         if (!AppLoader.addApp(APP_NAME, APP_PATH)) {
@@ -94,7 +95,12 @@ public final class WebLauncher {
                             int length;
                             try { length = input.read(bytes); } finally { input.close(); }
                             choiceFile.delete();
-                            selectMethod.invoke(midletLoader, Integer.parseInt(new String(bytes, 0, length, "UTF-8")));
+                            if (length > 0) {
+                                String raw = new String(bytes, 0, length, "UTF-8").trim();
+                                if (raw.length() > 0) {
+                                    selectMethod.invoke(midletLoader, Integer.parseInt(raw));
+                                }
+                            }
                         }
                         if (terminated.getBoolean(null)) {
                             System.out.println("[j2me-web] MIDLET_EXIT_REQUESTED");
@@ -118,5 +124,51 @@ public final class WebLauncher {
         }, "j2me-web-host-bridge");
         bridge.setDaemon(true);
         bridge.start();
+    }
+
+    private static int[] resolveWindowSize() {
+        int lcdW = 240;
+        int lcdH = 320;
+        int rotation = 0;
+        File profile = new File("/appdata/freej2meonminijvm.jar/j2me-web-profile.properties");
+        if (profile.isFile()) {
+            FileInputStream input = null;
+            try {
+                input = new FileInputStream(profile);
+                byte[] buf = new byte[4096];
+                int n = input.read(buf);
+                if (n > 0) {
+                    String text = new String(buf, 0, n, "UTF-8");
+                    String[] lines = text.split("\n");
+                    for (int i = 0; i < lines.length; i++) {
+                        String line = lines[i].trim();
+                        int eq = line.indexOf('=');
+                        if (eq <= 0) continue;
+                        String k = line.substring(0, eq).trim();
+                        String v = line.substring(eq + 1).trim();
+                        if ("width".equals(k)) lcdW = parseDimension(v, lcdW);
+                        else if ("height".equals(k)) lcdH = parseDimension(v, lcdH);
+                        else if ("rotation".equals(k)) rotation = parseDimension(v, 0);
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (input != null) {
+                    try { input.close(); } catch (Throwable ignored) { }
+                }
+            }
+        }
+        int effW = (rotation == 90 || rotation == 270) ? lcdH : lcdW;
+        int effH = (rotation == 90 || rotation == 270) ? lcdW : lcdH;
+        return new int[] { Math.max(960, effW + 64), Math.max(540, effH + 96) };
+    }
+
+    private static int parseDimension(String value, int fallback) {
+        try {
+            int parsed = Integer.parseInt(value);
+            return parsed > 0 && parsed <= 4096 ? parsed : fallback;
+        } catch (Throwable ignored) {
+            return fallback;
+        }
     }
 }
