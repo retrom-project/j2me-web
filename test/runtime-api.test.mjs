@@ -7,6 +7,7 @@ import {
   describeRuntime,
   detectManifestViewport,
   patchMemfsRename,
+  rmsMetadataSignature,
   runtimeAdapter,
   sha256Hex,
   validateRuntimeConfig
@@ -199,4 +200,16 @@ test("detectManifestViewport parses standard Nokia/J2ME display and orientation 
     )),
     { width: 176, height: 208 }
   );
+  assert.deepEqual(
+    await detectManifestViewport(buildStoredJar(
+      "Manifest-Version: 1.0\r\nNokia-MIDlet-Original-Display-Size: 240,320\r\nNokia-MIDlet-Target-Display-Size: 360,640\r\n"
+    )),
+    { width: 240, height: 320 }
+  );
+});
+
+test("rmsMetadataSignature distinguishes same-millisecond same-size inode replacements", () => {
+  const first = rmsMetadataSignature([{ path: "a.1", ino: 10, sizeBytes: 64, mtimeMs: 1700000000000, ctimeMs: 1700000000000 }]);
+  const replaced = rmsMetadataSignature([{ path: "a.1", ino: 11, sizeBytes: 64, mtimeMs: 1700000000000, ctimeMs: 1700000000000 }]);
+  assert.notEqual(first, replaced);
 });

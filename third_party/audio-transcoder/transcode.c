@@ -117,20 +117,21 @@ static void resampler_state_free(ResamplerState *state) {
 
 static int flush_resampler(OutputBuffer *output, ResamplerState *state) {
     if (!state || !state->swr || output->channels <= 0 || output->sample_rate <= 0) return 1;
-    int64_t delay = swr_get_delay(state->swr, state->input_rate > 0 ? state->input_rate : output->sample_rate);
-    int64_t samples = av_rescale_rnd(delay, output->sample_rate,
-                                     state->input_rate > 0 ? state->input_rate : output->sample_rate,
-                                     AV_ROUND_UP);
-    if (samples <= 0) samples = 256;
+    int in_rate = state->input_rate > 0 ? state->input_rate : output->sample_rate;
     int64_t frame_bytes = (int64_t) output->channels * 2;
-    if (samples > (MAX_OUTPUT_BYTES - output->size) / frame_bytes) return 0;
-    int bytes = (int) (samples * frame_bytes);
-    if (!output_reserve(output, bytes)) return 0;
-    uint8_t *target = output->data + output->size;
-    int written = swr_convert(state->swr, &target, (int) samples, NULL, 0);
-    if (written < 0) return 0;
-    output->size += written * output->channels * 2;
-    return 1;
+    for (;;) {
+        int64_t delay = swr_get_delay(state->swr, in_rate);
+        int64_t samples = av_rescale_rnd(delay, output->sample_rate, in_rate, AV_ROUND_UP);
+        if (samples < 256) samples = 256;
+        if (samples > (MAX_OUTPUT_BYTES - output->size) / frame_bytes) return 0;
+        int bytes = (int) (samples * frame_bytes);
+        if (!output_reserve(output, bytes)) return 0;
+        uint8_t *target = output->data + output->size;
+        int written = swr_convert(state->swr, &target, (int) samples, NULL, 0);
+        if (written < 0) return 0;
+        if (written == 0) return 1;
+        output->size += written * output->channels * 2;
+    }
 }
 
 static int append_frame(OutputBuffer *output, ResamplerState *state,
@@ -200,6 +201,7 @@ static int append_frame(OutputBuffer *output, ResamplerState *state,
     return 1;
 }
 
+/* Returns 1 on success, 0 on recoverable decode error, -1 on fatal output/memory error. */
 static int receive_frames(AVCodecContext *decoder, AVFrame *frame,
                           OutputBuffer *output, ResamplerState *state) {
     for (;;) {
@@ -208,7 +210,7 @@ static int receive_frames(AVCodecContext *decoder, AVFrame *frame,
         if (status < 0) return 0;
         int appended = append_frame(output, state, decoder, frame);
         av_frame_unref(frame);
-        if (!appended) return 0;
+        if (!appended) return -1;
     }
 }
 
@@ -261,7 +263,12 @@ OutputBuffer *transcode(const uint8_t *data, int size) {
                 if (output->size > WAV_HEADER_BYTES) continue;
                 goto cleanup;
             }
-            if (!receive_frames(decoder, frame, output, &resampler)) {
+            int recv_status = receive_frames(decoder, frame, output, &resampler);
+            if (recv_status < 0) {
+                av_packet_unref(packet);
+                goto cleanup;
+            }
+            if (recv_status == 0) {
                 av_packet_unref(packet);
                 if (output->size > WAV_HEADER_BYTES) continue;
                 goto cleanup;
@@ -270,7 +277,7 @@ OutputBuffer *transcode(const uint8_t *data, int size) {
         av_packet_unref(packet);
     }
     if (avcodec_send_packet(decoder, NULL) >= 0) {
-        (void) receive_frames(decoder, frame, output, &resampler);
+        if (receive_frames(decoder, frame, output, &resampler) < 0) goto cleanup;
     }
     if (!flush_resampler(output, &resampler)) goto cleanup;
     if (output->size <= WAV_HEADER_BYTES || !output->channels || !output->sample_rate) goto cleanup;

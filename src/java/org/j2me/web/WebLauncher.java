@@ -109,14 +109,12 @@ public final class WebLauncher {
                         Thread.sleep(10L);
                     }
                     System.out.println("[j2me-web] HOST_BRIDGE_READY");
-
-                    while (true) {
-                        if (terminated.getBoolean(null)) {
-                            System.out.println("[j2me-web] MIDLET_EXIT_REQUESTED");
-                            return;
-                        }
-                        Thread.sleep(25L);
+                    if (terminated.getBoolean(null)) {
+                        System.out.println("[j2me-web] MIDLET_EXIT_REQUESTED");
                     }
+                    // MobilePlatform.drawAppTerminated() emits MIDLET_EXIT_REQUESTED
+                    // directly on exit, so this startup bridge thread can now exit
+                    // and return its Emscripten pthread slot to the pool.
                 } catch (Throwable error) {
                     System.out.println("[j2me-web] HOST_BRIDGE_FAILED " + error);
                 }

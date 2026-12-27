@@ -268,3 +268,60 @@ test("setVolume requires active state and screenshot serializes behind checkpoin
   } finally { await runtime.exit(); }
   assert.throws(() => runtime.setVolume(0.2), /RUNTIME_INVALID_STATE/u);
 });
+
+test("failure reported during pause/resume settles without deadlocking operationTail", async () => {
+  let reportFailureRef;
+  let exits = 0;
+  const events = [];
+  const runtime = new GameRuntimeController(async (_t, _p, _e, reportFailure) => {
+    reportFailureRef = reportFailure;
+    return adapterFixture({
+      pause: async () => {
+        const err = new Error("J2ME_PAUSE_FAILED");
+        reportFailureRef(err);
+        throw err;
+      },
+      exit: async () => { exits += 1; }
+    });
+  }, capabilities);
+  runtime.subscribe((e) => events.push(e.type));
+  await runtime.mount({});
+  const outcome = await Promise.race([
+    runtime.pause().then(() => "resolved", (e) => `rejected:${e.message}`),
+    new Promise((r) => setTimeout(() => r("deadlocked"), 500))
+  ]);
+  assert.equal(outcome, "rejected:J2ME_PAUSE_FAILED");
+  assert.equal(runtime.getState(), "FAILED");
+  assert.equal(exits, 1);
+  assert.ok(events.includes("FATAL_ERROR"));
+  await runtime.exit();
+});
+
+test("async failure during in-flight checkpoint waits for checkpoint to finish before adapter.exit", async () => {
+  const order = [];
+  let reportFailureRef;
+  let finishCheckpoint;
+  const runtime = new GameRuntimeController(async (_t, _p, _e, reportFailure) => {
+    reportFailureRef = reportFailure;
+    return adapterFixture({
+      checkpoint: () => new Promise((resolve) => {
+        order.push("checkpoint:start");
+        finishCheckpoint = () => {
+          order.push("checkpoint:end");
+          resolve({ bytes: Uint8Array.of(1), format: "j2me-rms-bundle-v1" });
+        };
+      }),
+      exit: async () => { order.push("adapter:exit"); }
+    });
+  }, capabilities);
+  await runtime.mount({});
+  const cp = runtime.checkpoint().catch((e) => e.name);
+  await new Promise((r) => setTimeout(r, 10));
+  reportFailureRef(new Error("J2ME_CORE_CRASH"));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(order, ["checkpoint:start"]);
+  finishCheckpoint();
+  await cp;
+  await runtime.exit();
+  assert.deepEqual(order, ["checkpoint:start", "checkpoint:end", "adapter:exit"]);
+});

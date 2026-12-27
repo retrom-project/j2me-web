@@ -48,7 +48,7 @@ export class GameRuntimeController {
       this.emit({ type: "READY" });
     } catch (error) {
       if (!exitHasStarted(this.state)) {
-        const failing = this.fail(error, { waitForLoading: false });
+        const failing = this.fail(error);
         finishLoading();
         await failing;
       }
@@ -56,8 +56,18 @@ export class GameRuntimeController {
     } finally { finishLoading(); }
   }
 
-  pause() { return this.enqueue(() => this.performPause()); }
-  resume() { return this.enqueue(() => this.performResume()); }
+  pause() {
+    return this.enqueue(() => this.performPause()).catch(async (error) => {
+      await this.failurePromise;
+      throw error;
+    });
+  }
+  resume() {
+    return this.enqueue(() => this.performResume()).catch(async (error) => {
+      await this.failurePromise;
+      throw error;
+    });
+  }
   checkpoint() { return this.enqueue(() => this.performCheckpoint()); }
   acknowledgeCheckpoint(payload) {
     return this.enqueue(async () => {
@@ -124,14 +134,17 @@ export class GameRuntimeController {
     this.adapter.setVolume(value);
   }
 
-  setInput(action, pressed) {
+  setInput(action, pressed, options) {
     this.requireCapability("virtualKeyInput");
     this.requireActiveState();
-    if (!this.capabilities.virtualKeyActions?.includes(action) || typeof pressed !== "boolean") {
+    if (!this.capabilities.virtualKeyActions?.includes(action) || typeof pressed !== "boolean" ||
+      (options !== undefined && (typeof options !== "object" || options === null ||
+        (options.repeat !== undefined && typeof options.repeat !== "boolean")))) {
       throw new Error("J2ME_INPUT_INVALID");
     }
     if (this.state === "PAUSED") return;
-    this.requireAdapter().setInput(action, pressed);
+    if (options !== undefined) this.requireAdapter().setInput(action, pressed, options);
+    else this.requireAdapter().setInput(action, pressed);
   }
 
   unlockAudio() {
@@ -256,7 +269,7 @@ export class GameRuntimeController {
       this.assertOperationActive(expected);
       this.transition(next);
     } catch (error) {
-      if (!exitHasStarted(this.state)) await this.fail(error, { waitForOperations: false });
+      if (!exitHasStarted(this.state)) void this.fail(error);
       throw stableError(error);
     }
   }
@@ -280,19 +293,19 @@ export class GameRuntimeController {
     if (exitError) throw stableError(exitError);
   }
 
-  fail(error, options = {}) {
+  fail(error) {
     if (exitHasStarted(this.state)) return Promise.resolve();
-    this.failurePromise ??= Promise.resolve().then(() => this.performFailure(error, options));
+    this.failurePromise ??= Promise.resolve().then(() => this.performFailure(error));
     return this.failurePromise;
   }
 
-  async performFailure(error, { waitForLoading = true, waitForOperations = true } = {}) {
+  async performFailure(error) {
     if (exitHasStarted(this.state)) return;
     this.stopAvailabilityPolling();
     this.loadingAbort.abort();
     if (this.state !== "FAILED" && this.state !== "EXITED") this.transition("FAILED");
-    if (waitForLoading) await this.loadingSettled;
-    if (waitForOperations) await this.operationTail;
+    await this.loadingSettled;
+    await this.operationTail;
     const adapter = this.adapter;
     this.adapter = null;
     try { await adapter?.exit(); } catch { /* Preserve the original failure. */ }

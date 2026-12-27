@@ -140,7 +140,10 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
     ...(config.adapter.viewport ? { viewport: config.adapter.viewport } : {})
   });
   const initialScalingMode = config.adapter.scalingMode ?? "SHARP_FIT";
-  const surface = createSurface(document, frameWindow, profile.viewport, initialScalingMode);
+  const effectiveViewport = (profile.rotation === 90 || profile.rotation === 270)
+    ? { width: profile.viewport.height, height: profile.viewport.width }
+    : { ...profile.viewport };
+  const surface = createSurface(document, frameWindow, effectiveViewport, initialScalingMode);
   const presenter = new LcdPresenter(surface);
   target.replaceChildren(surface.root);
   const runtimeBaseUrl = new URL(normalizedBase(config.adapter.runtimeBaseUrl), document.baseURI);
@@ -163,7 +166,7 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
   let mirrorFrame = 0;
   let mirrorCount = 0;
   let viewMode = "LCD";
-  let viewport = { ...profile.viewport };
+  let viewport = { ...effectiveViewport };
   let scalingMode = initialScalingMode;
   let exitReported = false;
   let coreFailed = false;
@@ -484,8 +487,10 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
     },
     pause: pauseCore,
     resume: resumeCore,
-    screenshot: () => {
-      if (!paused) presenter.sync(module._j2me_get_frame_count(), viewMode === "LCD");
+    screenshot: async () => {
+      if (!paused && presenter.frame === null) {
+        await new Promise((resolve) => frameWindow.requestAnimationFrame(resolve));
+      }
       return canvasBlob(surface.staging);
     },
     setVolume: (value) => {
@@ -510,14 +515,18 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
       else if (presenter.frame !== null) presenter.sync(presenter.frame, viewMode === "LCD");
       surface.source.focus({ preventScroll: true });
     },
-    setInput: (action, pressed) => {
+    setInput: (action, pressed, options) => {
       if (!VIRTUAL_KEY_ACTIONS.includes(action) || typeof pressed !== "boolean") {
         throw new Error("J2ME_INPUT_INVALID");
       }
       if (loading || startupWaiting || paused || exited) return;
       const alreadyPressed = pressedVirtualKeys.has(action);
+      if (pressed && alreadyPressed && options?.repeat === true) {
+        dispatchAction(frameWindow, surface.source, action, true, profile, true);
+        return;
+      }
       if (pressed === alreadyPressed) return;
-      dispatchAction(frameWindow, surface.source, action, pressed, profile);
+      dispatchAction(frameWindow, surface.source, action, pressed, profile, false);
       if (pressed) pressedVirtualKeys.add(action);
       else pressedVirtualKeys.delete(action);
     },
@@ -533,13 +542,11 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
       if (!validViewport(value)) throw new Error("J2ME_VIEWPORT_INVALID");
       viewport = { width: value.width, height: value.height };
       resizeDisplay(surface, viewport, scalingMode);
-      if (!paused) {
-        presenter.invalidate(true);
-        presenter.sync(module._j2me_get_frame_count(), viewMode === "LCD");
-      } else {
-        presenter.invalidate(false);
-        if (presenter.frame !== null) presenter.sync(presenter.frame, viewMode === "LCD");
-      }
+      // Never read the preserveDrawingBuffer:false WebGL2 source off-tick;
+      // resizeDisplay retains the previous logical frame in staging until
+      // the next core presentation updates it inside requestAnimationFrame.
+      presenter.invalidate(false);
+      if (presenter.frame !== null) presenter.sync(presenter.frame, viewMode === "LCD");
     },
     unlockAudio: () => resumeRuntimeAudio(frameWindow)
   };
@@ -571,8 +578,7 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
       paused = false;
       module.resumeMainLoop?.();
       resumeRuntimeAudio(frameWindow);
-      loading = false;
-    surface.source.focus({ preventScroll: true });
+      surface.source.focus({ preventScroll: true });
     } catch (error) {
       if (!signal.aborted) fatal(error);
       throw error;
@@ -738,8 +744,26 @@ function resizeDisplay(surface, viewport, scalingMode) {
   surface.scalingMode = scalingMode;
   surface.display.width = viewport.width * factor;
   surface.display.height = viewport.height * factor;
+  const stagingChanged = surface.staging.width !== viewport.width || surface.staging.height !== viewport.height;
+  let snapshot = null;
+  if (stagingChanged && surface.staging.width > 0 && surface.staging.height > 0 &&
+    surface.staging.ownerDocument?.createElement) {
+    snapshot = surface.staging.ownerDocument.createElement("canvas");
+    snapshot.width = surface.staging.width;
+    snapshot.height = surface.staging.height;
+    const snapCtx = snapshot.getContext("2d", { alpha: false });
+    if (snapCtx) snapCtx.drawImage(surface.staging, 0, 0);
+  }
   if (surface.staging.width !== viewport.width) surface.staging.width = viewport.width;
   if (surface.staging.height !== viewport.height) surface.staging.height = viewport.height;
+  if (snapshot) {
+    const stagingCtx = surface.staging.getContext("2d", { alpha: false });
+    if (stagingCtx) {
+      stagingCtx.imageSmoothingEnabled = false;
+      stagingCtx.drawImage(snapshot, 0, 0, snapshot.width, snapshot.height,
+        0, 0, viewport.width, viewport.height);
+    }
+  }
   surface.scaledPixels = scalingMode === "SCALE2X"
     ? new Uint32Array(viewport.width * viewport.height * 4)
     : null;
@@ -840,11 +864,11 @@ function releaseKeys(frameWindow, canvas, pressed, profile = null) {
   pressed.clear();
 }
 
-function dispatchAction(frameWindow, canvas, action, down, profile) {
+function dispatchAction(frameWindow, canvas, action, down, profile, repeat = false) {
   const key = keyDescriptor(action, profile);
   if (!key) return;
   const event = new frameWindow.KeyboardEvent(down ? "keydown" : "keyup", {
-    bubbles: true, cancelable: true, code: key.code, key: key.key
+    bubbles: true, cancelable: true, code: key.code, key: key.key, repeat
   });
   Object.defineProperties(event, {
     keyCode: { value: key.keyCode },
@@ -865,19 +889,25 @@ function readRmsFiles(fs, readContents = true) {
       if (fs.isDir(stats.mode)) visit(child, path);
       else files.push(readContents
         ? { path, bytes: fs.readFile(child) }
-        : { path, sizeBytes: stats.size, mtimeMs: Number(stats.mtimeMs ?? stats.mtime ?? 0) });
+        : {
+          path,
+          ino: Number(stats.ino ?? 0),
+          sizeBytes: stats.size,
+          mtimeMs: Number(stats.mtimeMs ?? stats.mtime ?? 0),
+          ctimeMs: Number(stats.ctimeMs ?? stats.ctime ?? 0)
+        });
     }
   };
   visit(persistenceRoot, "");
   return files;
 }
 
-function rmsMetadataSignature(meta) {
+export function rmsMetadataSignature(meta) {
   if (!meta.length) return "";
   let out = "";
   for (let i = 0; i < meta.length; i += 1) {
     const item = meta[i];
-    out += `${item.path}:${item.sizeBytes}:${item.mtimeMs}\n`;
+    out += `${item.path}:${item.ino ?? 0}:${item.sizeBytes}:${item.mtimeMs}:${item.ctimeMs ?? 0}\n`;
   }
   return out;
 }
@@ -994,8 +1024,8 @@ export async function detectManifestViewport(jarBytes) {
     const manifestText = await extractJarManifest(jarBytes);
     if (!manifestText) return null;
     const headers = parseManifestHeaders(manifestText);
-    const explicit = parseDisplaySize(headers.get("nokia-midlet-target-display-size")) ??
-      parseDisplaySize(headers.get("nokia-midlet-original-display-size"));
+    const explicit = parseDisplaySize(headers.get("nokia-midlet-original-display-size")) ??
+      parseDisplaySize(headers.get("nokia-midlet-target-display-size"));
     const isS60Touch = headers.has("nokia-midlet-on-screen-keypad");
     const orientation = (headers.get("nokia-midlet-app-orientation") ?? "").trim().toLowerCase();
     let width = explicit?.width ?? (isS60Touch ? 360 : null);
@@ -1024,7 +1054,8 @@ async function extractJarManifest(bytes) {
   const minEocd = Math.max(0, bytes.byteLength - 65557);
   let eocd = -1;
   for (let pos = bytes.byteLength - 22; pos >= minEocd; pos -= 1) {
-    if (view.getUint32(pos, true) === 0x06054b50) {
+    if (view.getUint32(pos, true) === 0x06054b50 &&
+      pos + 22 + view.getUint16(pos + 20, true) === bytes.byteLength) {
       eocd = pos;
       break;
     }

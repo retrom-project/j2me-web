@@ -54,12 +54,10 @@ export class VirtualKeyState {
     this.dispatch(action, true);
     entry.delay = this.setTimeout(() => {
       if (!this.actions.has(action)) return;
-      this.dispatch(action, false);
-      this.dispatch(action, true);
+      this.dispatch(action, true, { repeat: true });
       entry.interval = this.setInterval(() => {
         if (!this.actions.has(action)) return;
-        this.dispatch(action, false);
-        this.dispatch(action, true);
+        this.dispatch(action, true, { repeat: true });
       }, this.repeatIntervalMs);
     }, this.repeatDelayMs);
   }
@@ -102,8 +100,11 @@ export function createVirtualKeypad(runtime, container, profile, options = {}) {
   root.className = "j2me-virtual-keypad";
   root.setAttribute("aria-label", "J2ME 触屏按键");
   const state = new VirtualKeyState({
-    dispatch: (action, pressed) => {
-      if (runtime.getState() === "RUNNING") runtime.setInput(action, pressed);
+    dispatch: (action, pressed, repeatOptions) => {
+      if (runtime.getState() === "RUNNING") {
+        if (repeatOptions !== undefined) runtime.setInput(action, pressed, repeatOptions);
+        else runtime.setInput(action, pressed);
+      }
     },
     repeatDelayMs: profile.input.repeatDelayMs,
     repeatIntervalMs: profile.input.repeatIntervalMs,
