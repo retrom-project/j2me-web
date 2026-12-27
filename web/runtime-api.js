@@ -144,7 +144,15 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
     ? { width: profile.viewport.height, height: profile.viewport.width }
     : { ...profile.viewport };
   const surface = createSurface(document, frameWindow, effectiveViewport, initialScalingMode);
-  const presenter = new LcdPresenter(surface);
+  const enableAutoCrop = !hasExplicitViewport && !manifestViewport &&
+    effectiveViewport.width === 240 && effectiveViewport.height === 320;
+  const presenter = new LcdPresenter(surface, {
+    autoCrop: enableAutoCrop,
+    onPresentViewportChange: (next) => {
+      applyPresentViewport(surface, next, scalingMode);
+      diagnostic(`presentation auto-crop ${next.width}x${next.height} (logical ${effectiveViewport.width}x${effectiveViewport.height})`);
+    }
+  });
   target.replaceChildren(surface.root);
   const runtimeBaseUrl = new URL(normalizedBase(config.adapter.runtimeBaseUrl), document.baseURI);
   const previousMediaTranscode = frameWindow.__j2meMediaTranscode;
@@ -511,6 +519,18 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
       if (presenter.frame === null) {
         throw new Error("PLAYER_SCREENSHOT_UNAVAILABLE");
       }
+      const present = surface.presentViewport ?? surface.logicalViewport;
+      if (present.width !== surface.logicalViewport.width || present.height !== surface.logicalViewport.height) {
+        const cropped = surface.staging.ownerDocument.createElement("canvas");
+        cropped.width = present.width;
+        cropped.height = present.height;
+        const ctx = cropped.getContext("2d", { alpha: false });
+        if (ctx) {
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(surface.staging, 0, 0, present.width, present.height, 0, 0, present.width, present.height);
+          return canvasBlob(cropped);
+        }
+      }
       return canvasBlob(surface.staging);
     },
     setVolume: (value) => {
@@ -529,7 +549,7 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
     setScalingMode: (mode) => {
       if (!validScalingMode(mode)) throw new Error("J2ME_SCALING_MODE_INVALID");
       scalingMode = mode;
-      resizeDisplay(surface, viewport, scalingMode);
+      resizeDisplay(surface, viewport, scalingMode, surface.presentViewport ?? viewport);
       // Never read the preserveDrawingBuffer:false WebGL2 source off-tick;
       // re-present the retained logical frame from staging until mirror()
       // captures newer core frames inside requestAnimationFrame.
@@ -565,7 +585,8 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
     setViewport: (value) => {
       if (!validViewport(value)) throw new Error("J2ME_VIEWPORT_INVALID");
       viewport = { width: value.width, height: value.height };
-      resizeDisplay(surface, viewport, scalingMode);
+      presenter.disableAutoCrop();
+      resizeDisplay(surface, viewport, scalingMode, viewport);
       // Never read the preserveDrawingBuffer:false WebGL2 source off-tick;
       // resizeDisplay retains the previous logical frame in staging until
       // the next core presentation updates it inside requestAnimationFrame.
@@ -795,23 +816,32 @@ function createSurface(document, frameWindow, viewport, scalingMode) {
     background: "#000", display: "block", imageRendering: "pixelated",
     maxHeight: "100%", maxWidth: "100%", outline: "none", touchAction: "none"
   });
-  const surface = { root, source, display, staging, resizeObserver: null, logicalViewport: null };
-  resizeDisplay(surface, viewport, scalingMode);
+  const surface = { root, source, display, staging, resizeObserver: null, logicalViewport: null, presentViewport: null };
+  resizeDisplay(surface, viewport, scalingMode, viewport);
   root.append(source, display);
   if (typeof frameWindow.ResizeObserver === "function") {
     surface.resizeObserver = new frameWindow.ResizeObserver(() =>
-      updatePresentation(surface, surface.logicalViewport, surface.scalingMode));
+      updatePresentation(surface, surface.presentViewport ?? surface.logicalViewport, surface.scalingMode));
     surface.resizeObserver.observe(root);
   }
   return surface;
 }
 
-function resizeDisplay(surface, viewport, scalingMode) {
+function applyPresentViewport(surface, presentViewport, scalingMode) {
   const factor = scalingMode === "SCALE2X" ? 2 : 1;
-  surface.logicalViewport = { ...viewport };
+  surface.presentViewport = { ...presentViewport };
   surface.scalingMode = scalingMode;
-  surface.display.width = viewport.width * factor;
-  surface.display.height = viewport.height * factor;
+  surface.display.width = presentViewport.width * factor;
+  surface.display.height = presentViewport.height * factor;
+  surface.scaledImage = null;
+  surface.display.style.aspectRatio = `${presentViewport.width} / ${presentViewport.height}`;
+  const context = surface.display.getContext("2d", { alpha: false });
+  if (context) context.imageSmoothingEnabled = false;
+  updatePresentation(surface, presentViewport, scalingMode);
+}
+
+function resizeDisplay(surface, viewport, scalingMode, presentViewport = viewport) {
+  surface.logicalViewport = { ...viewport };
   const stagingChanged = surface.staging.width !== viewport.width || surface.staging.height !== viewport.height;
   let snapshot = null;
   if (stagingChanged && surface.staging.width > 0 && surface.staging.height > 0 &&
@@ -825,18 +855,18 @@ function resizeDisplay(surface, viewport, scalingMode) {
   if (surface.staging.width !== viewport.width) surface.staging.width = viewport.width;
   if (surface.staging.height !== viewport.height) surface.staging.height = viewport.height;
   if (snapshot) {
-    const stagingCtx = surface.staging.getContext("2d", { alpha: false });
+    const stagingCtx = surface.staging.getContext("2d", { alpha: false, willReadFrequently: true });
     if (stagingCtx) {
       stagingCtx.imageSmoothingEnabled = false;
       stagingCtx.drawImage(snapshot, 0, 0, snapshot.width, snapshot.height,
         0, 0, viewport.width, viewport.height);
     }
   }
-  surface.scaledImage = null;
-  surface.display.style.aspectRatio = `${viewport.width} / ${viewport.height}`;
-  const context = surface.display.getContext("2d", { alpha: false });
-  if (context) context.imageSmoothingEnabled = false;
-  updatePresentation(surface, viewport, scalingMode);
+  const boundedPresent = {
+    width: Math.min(presentViewport.width, viewport.width),
+    height: Math.min(presentViewport.height, viewport.height)
+  };
+  applyPresentViewport(surface, boundedPresent, scalingMode);
 }
 
 function updatePresentation(surface, viewport, scalingMode) {
@@ -871,10 +901,11 @@ function installPointerForwarding(surface, frameWindow, activate, isActive) {
     }
     const output = surface.display.getBoundingClientRect();
     const source = surface.source.getBoundingClientRect();
-    const rawX = (event.clientX - output.left) / Math.max(1, output.width) * surface.logicalViewport.width;
-    const rawY = (event.clientY - output.top) / Math.max(1, output.height) * surface.logicalViewport.height;
-    const clampedX = Math.max(0, Math.min(Math.max(0, surface.logicalViewport.width - 1), rawX));
-    const clampedY = Math.max(0, Math.min(Math.max(0, surface.logicalViewport.height - 1), rawY));
+    const active = surface.presentViewport ?? surface.logicalViewport;
+    const rawX = (event.clientX - output.left) / Math.max(1, output.width) * active.width;
+    const rawY = (event.clientY - output.top) / Math.max(1, output.height) * active.height;
+    const clampedX = Math.max(0, Math.min(Math.max(0, active.width - 1), rawX));
+    const clampedY = Math.max(0, Math.min(Math.max(0, active.height - 1), rawY));
     const x = 2 + clampedX;
     const y = 32 + clampedY;
     const type = event.type === "pointerdown" ? "mousedown" :
