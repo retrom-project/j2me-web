@@ -198,7 +198,7 @@ java -Djava.awt.headless=true -cp /build/classes/fontgen GenerateSupplementFont 
   "$MINI/extlib/xgui/src/main/resource/res/NotoEmoji+NotoSansCJKSC-Regular.ttf" \
   /build/classes/freej2me/12txt_ext.bin
 java -Djava.awt.headless=true -cp /build/classes/fontgen GenerateSupplementFont \
-  --standalone 16 13 13 5 15.0 \
+  --standalone 16 13 15 5 14.5 \
   "$MINI/extlib/xgui/src/main/resource/res/NotoEmoji+NotoSansCJKSC-Regular.ttf" \
   /build/classes/freej2me/16txt.bin
 mkdir -p /build/classes/freej2me/lib

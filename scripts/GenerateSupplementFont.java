@@ -157,6 +157,10 @@ public final class GenerateSupplementFont {
         if (glyphSize <= 0 || glyphSize > 16) {
             throw new IllegalArgumentException("glyphSize must be in 1..16: " + glyphSize);
         }
+        int yOffset = ascent - baseline;
+        if (yOffset < 0 || yOffset > 127) {
+            throw new IllegalArgumentException("ascent - baseline must be in 0..127: " + yOffset);
+        }
         int glyphBytes = glyphSize * 2;
         int[][] allRanges = new int[STANDALONE_ASCII.length + RANGES.length][];
         System.arraycopy(STANDALONE_ASCII, 0, allRanges, 0, STANDALONE_ASCII.length);
@@ -177,6 +181,7 @@ public final class GenerateSupplementFont {
         byte[] bitmaps = new byte[maxGlyphs * glyphBytes];
         int count = 0;
         int fullWidthAdv = Math.max(1, Math.min(glyphSize, Math.round(fontSize)));
+        int[] rows = new int[glyphSize];
 
         for (int[] range : allRanges) {
             for (int cp = range[0]; cp <= range[1]; cp++) {
@@ -188,23 +193,6 @@ public final class GenerateSupplementFont {
                 g.setColor(Color.WHITE);
                 g.drawString(String.valueOf(ch), 0, baseline);
 
-                boolean anyPixel = false;
-                int bmpOff = count * glyphBytes;
-                for (int y = 0; y < glyphSize; y++) {
-                    int rowBits = 0;
-                    for (int x = 0; x < glyphSize; x++) {
-                        int luma = img.getRGB(x, y) & 0xFF;
-                        if (luma >= 128) {
-                            rowBits |= (0x8000 >>> x);
-                            anyPixel = true;
-                        }
-                    }
-                    bitmaps[bmpOff + (y << 1)] = (byte) ((rowBits >>> 8) & 0xFF);
-                    bitmaps[bmpOff + (y << 1) + 1] = (byte) (rowBits & 0xFF);
-                }
-
-                if (!anyPixel && cp != 0x0020 && cp != 0x00A0 && cp != 0x3000) continue;
-
                 int adv;
                 if (cp == 0x0020 || cp == 0x00A0) {
                     adv = Math.max(4, Math.min(8, fm.charWidth(' ')));
@@ -214,6 +202,40 @@ public final class GenerateSupplementFont {
                     adv = fm.charWidth(ch);
                     if (adv < 4) adv = 4;
                     if (adv > glyphSize) adv = glyphSize;
+                }
+
+                boolean anyPixel = false;
+                int minX = glyphSize;
+                int maxX = -1;
+                for (int y = 0; y < glyphSize; y++) {
+                    int rowBits = 0;
+                    for (int x = 0; x < glyphSize; x++) {
+                        int luma = img.getRGB(x, y) & 0xFF;
+                        if (luma >= 128) {
+                            rowBits |= (0x8000 >>> x);
+                            anyPixel = true;
+                            if (x < minX) minX = x;
+                            if (x > maxX) maxX = x;
+                        }
+                    }
+                    rows[y] = rowBits;
+                }
+
+                if (!anyPixel && cp != 0x0020 && cp != 0x00A0 && cp != 0x3000) continue;
+
+                // Normalize full-width CJK horizontal left bearing: when ink touches
+                // x=0 and there is slack before the advance edge, shift right +1px so
+                // glyphs like '好' do not fuse into left button/box borders.
+                if (anyPixel && isFullWidthCjk(cp) && minX == 0 && maxX < adv - 1) {
+                    for (int y = 0; y < glyphSize; y++) {
+                        rows[y] = (rows[y] >>> 1) & 0xFFFF;
+                    }
+                }
+
+                int bmpOff = count * glyphBytes;
+                for (int y = 0; y < glyphSize; y++) {
+                    bitmaps[bmpOff + (y << 1)] = (byte) ((rows[y] >>> 8) & 0xFF);
+                    bitmaps[bmpOff + (y << 1) + 1] = (byte) (rows[y] & 0xFF);
                 }
 
                 codepoints[count] = cp;
@@ -232,7 +254,7 @@ public final class GenerateSupplementFont {
             out.writeByte(glyphSize);
             out.writeByte(ascent);
             out.writeByte(descent);
-            out.writeByte(0);
+            out.writeByte(yOffset);
             for (int i = 0; i < count; i++) {
                 out.writeShort(codepoints[i]);
                 out.writeByte(advances[i]);
@@ -241,6 +263,6 @@ public final class GenerateSupplementFont {
             out.write(bitmaps, 0, count * glyphBytes);
         }
         System.out.println("Generated " + outFile.getName() + ": " + count + " standalone " + glyphSize + "px glyphs ("
-                + (12 + count * (4 + glyphBytes)) + " bytes)");
+                + (12 + count * (4 + glyphBytes)) + " bytes, yOffset=" + yOffset + ")");
     }
 }
