@@ -224,7 +224,7 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
     }
     diagnostic(`${error ? "[error] " : ""}${message}`);
     const text = String(message).trim();
-    if (!error && /^(?:\[j2me-web\] )?HOST_STARTUP_EXECUTING$/u.test(text)) {
+    if (!error && /^(?:\[j2me-web\] )?HOST_STARTUP_EXECUTING(?: [1-9][0-9]{0,3})?$/u.test(text)) {
       startupWaiting = false;
       startupLastExecution = frameWindow.performance.now();
     }
@@ -351,6 +351,24 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
     signal.throwIfAborted();
     if (typeof module.callMain !== "function") throw new Error("J2ME_RUNTIME_ASSET_INVALID");
     module.callMain(moduleOptions.arguments);
+    // Start mirroring immediately after Emscripten registers its main loop so
+    // the first frame rendered before HOST_BRIDGE_READY is captured on-tick
+    // before compositing clears the preserveDrawingBuffer:false WebGL2 surface.
+    const mirror = () => {
+      if (exited) return;
+      if (!paused) {
+        const frame = module._j2me_get_frame_count?.() ?? 0;
+        if (frame > 0) presenter.sync(frame, !loading && viewMode === "LCD");
+        if (!loading && !startupWaiting) {
+          if (document.hasFocus() && !document.hidden) updateGamepad(frameWindow, surface.source, pressedGamepadKeys, profile);
+          else releaseKeys(frameWindow, surface.source, pressedGamepadKeys, profile);
+          mirrorCount += 1;
+          if (mirrorCount % 30 === 0) resumeRuntimeAudio(frameWindow);
+        }
+      }
+      mirrorFrame = frameWindow.requestAnimationFrame(mirror);
+    };
+    mirrorFrame = frameWindow.requestAnimationFrame(mirror);
     // User think time has no execution deadline. Only a published, actionable
     // choice suspends this clock; parsing/loading/selected startup remain bounded.
     let ready = false;
@@ -363,19 +381,8 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
       await new Promise(resolve => frameWindow.setTimeout(resolve, 20));
     }
     loading = false;
+    if (presenter.frame !== null) presenter.sync(presenter.frame, viewMode === "LCD");
     surface.source.focus({ preventScroll: true });
-    const mirror = () => {
-      if (exited) return;
-      if (!paused) {
-        presenter.sync(module._j2me_get_frame_count(), viewMode === "LCD");
-        if (document.hasFocus() && !document.hidden) updateGamepad(frameWindow, surface.source, pressedGamepadKeys, profile);
-        else releaseKeys(frameWindow, surface.source, pressedGamepadKeys, profile);
-        mirrorCount += 1;
-        if (mirrorCount % 30 === 0) resumeRuntimeAudio(frameWindow);
-      }
-      mirrorFrame = frameWindow.requestAnimationFrame(mirror);
-    };
-    mirrorFrame = frameWindow.requestAnimationFrame(mirror);
     resumeRuntimeAudio(frameWindow);
   } catch (error) {
     await cleanup();
@@ -489,7 +496,10 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
     resume: resumeCore,
     screenshot: async () => {
       if (!paused && presenter.frame === null) {
-        await new Promise((resolve) => frameWindow.requestAnimationFrame(resolve));
+        await waitForPresentedFrame();
+      }
+      if (presenter.frame === null) {
+        throw new Error("PLAYER_SCREENSHOT_UNAVAILABLE");
       }
       return canvasBlob(surface.staging);
     },
@@ -510,9 +520,11 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
       if (!validScalingMode(mode)) throw new Error("J2ME_SCALING_MODE_INVALID");
       scalingMode = mode;
       resizeDisplay(surface, viewport, scalingMode);
-      presenter.invalidate();
-      if (!paused) presenter.sync(module._j2me_get_frame_count(), viewMode === "LCD");
-      else if (presenter.frame !== null) presenter.sync(presenter.frame, viewMode === "LCD");
+      // Never read the preserveDrawingBuffer:false WebGL2 source off-tick;
+      // re-present the retained logical frame from staging until mirror()
+      // captures newer core frames inside requestAnimationFrame.
+      presenter.invalidate(false);
+      if (presenter.frame !== null) presenter.sync(presenter.frame, viewMode === "LCD");
       surface.source.focus({ preventScroll: true });
     },
     setInput: (action, pressed, options) => {
@@ -533,9 +545,11 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
     setViewMode: (mode) => {
       viewMode = mode;
       applyViewMode(surface, viewMode);
-      presenter.invalidate();
-      if (!paused) presenter.sync(module._j2me_get_frame_count(), viewMode === "LCD");
-      else if (presenter.frame !== null) presenter.sync(presenter.frame, viewMode === "LCD");
+      // Never read the preserveDrawingBuffer:false WebGL2 source off-tick;
+      // re-present the retained logical frame from staging until mirror()
+      // captures newer core frames inside requestAnimationFrame.
+      presenter.invalidate(false);
+      if (presenter.frame !== null) presenter.sync(presenter.frame, viewMode === "LCD");
       surface.source.focus({ preventScroll: true });
     },
     setViewport: (value) => {
@@ -551,9 +565,35 @@ async function mountJ2me(config, target, options, reportProgress, reportExitRequ
     unlockAudio: () => resumeRuntimeAudio(frameWindow)
   };
 
+  async function waitForPresentedFrame(maxFrames = 3) {
+    for (let attempt = 0; attempt < maxFrames && presenter.frame === null && !paused && !exited && !document.hidden; attempt += 1) {
+      if (signal.aborted) break;
+      await new Promise((resolve) => {
+        let settled = false;
+        let rafId = 0;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", finish);
+          frameWindow.clearTimeout(timer);
+          if (rafId) frameWindow.cancelAnimationFrame?.(rafId);
+          resolve();
+        };
+        signal.addEventListener("abort", finish, { once: true });
+        const timer = frameWindow.setTimeout(finish, 50);
+        rafId = frameWindow.requestAnimationFrame(finish);
+      });
+    }
+  }
+
   async function pauseCore(allowAborted = false) {
     if (exited || paused) throw new Error("J2ME_RUNTIME_INVALID_STATE");
     try {
+      if (!allowAborted && presenter.frame === null) {
+        await waitForPresentedFrame();
+        if (exited || paused) throw new Error("J2ME_RUNTIME_INVALID_STATE");
+        signal.throwIfAborted();
+      }
       releaseKeys(frameWindow, surface.source, pressedGamepadKeys, profile);
       releaseKeys(frameWindow, surface.source, pressedVirtualKeys, profile);
       frameWindow.dispatchEvent(new frameWindow.Event("blur"));
@@ -764,9 +804,6 @@ function resizeDisplay(surface, viewport, scalingMode) {
         0, 0, viewport.width, viewport.height);
     }
   }
-  surface.scaledPixels = scalingMode === "SCALE2X"
-    ? new Uint32Array(viewport.width * viewport.height * 4)
-    : null;
   surface.scaledImage = null;
   surface.display.style.aspectRatio = `${viewport.width} / ${viewport.height}`;
   const context = surface.display.getContext("2d", { alpha: false });

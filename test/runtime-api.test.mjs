@@ -213,3 +213,381 @@ test("rmsMetadataSignature distinguishes same-millisecond same-size inode replac
   const replaced = rmsMetadataSignature([{ path: "a.1", ino: 11, sizeBytes: 64, mtimeMs: 1700000000000, ctimeMs: 1700000000000 }]);
   assert.notEqual(first, replaced);
 });
+
+async function createMountFixture({ jarBytes = Uint8Array.of(0x50, 0x4b, 0x03, 0x04), viewport = { width: 2, height: 2 } } = {}) {
+  const jarDigest = await sha256Hex(jarBytes);
+  let nowMs = 1000;
+  let nextRafId = 1;
+  const rafQueue = new Map();
+  const canvases = [];
+  const sourceReads = [];
+  const displayPaints = [];
+  let sourceTag = "blank";
+
+  const makeElement = (tag) => {
+    const element = {
+      tagName: tag.toUpperCase(),
+      className: "",
+      dataset: {},
+      style: {},
+      width: 0,
+      height: 0,
+      clientWidth: viewport.width,
+      clientHeight: viewport.height,
+      children: [],
+      ownerDocument: null,
+      setAttribute() {},
+      focus() {},
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() { return true; },
+      append(...nodes) { this.children.push(...nodes); },
+      replaceChildren(...nodes) { this.children = [...nodes]; }
+    };
+    if (tag === "canvas") {
+      element._pixelTag = "blank";
+      const ctx = {
+        canvas: element,
+        imageSmoothingEnabled: false,
+        drawImage(src) {
+          if (src.className === "j2me-runtime-source") {
+            sourceReads.push(sourceTag);
+            element._pixelTag = sourceTag;
+          } else {
+            if (element.className === "j2me-runtime-display") {
+              displayPaints.push({ mode: "drawImage", tag: src._pixelTag });
+            }
+            element._pixelTag = src._pixelTag;
+          }
+        },
+        getImageData(x, y, w, h) {
+          const data = new Uint8ClampedArray(w * h * 4);
+          const value = element._pixelTag === "blank" ? 0 : 0x5a;
+          data.fill(value);
+          return { data, width: w, height: h };
+        },
+        createImageData(w, h) {
+          return { data: new Uint8ClampedArray(w * h * 4), width: w, height: h };
+        },
+        putImageData(image) {
+          displayPaints.push({ mode: "putImageData", tag: element._pixelTag, byteLength: image.data.byteLength });
+        }
+      };
+      element.getContext = () => ctx;
+      element.toBlob = (cb, type = "image/png") => cb(new Blob([element._pixelTag], { type }));
+      canvases.push(element);
+    }
+    return element;
+  };
+
+  const document = {
+    baseURI: "https://runtime.example/",
+    defaultView: null,
+    hidden: false,
+    hasFocus: () => true,
+    addEventListener() {},
+    removeEventListener() {},
+    createElement(tag) {
+      const el = makeElement(tag);
+      el.ownerDocument = document;
+      return el;
+    }
+  };
+  const frameWindow = {
+    document,
+    crossOriginIsolated: true,
+    SharedArrayBuffer: globalThis.SharedArrayBuffer,
+    WebAssembly: globalThis.WebAssembly,
+    crypto: globalThis.crypto,
+    Event: globalThis.Event,
+    KeyboardEvent: class extends Event { constructor(type, init = {}) { super(type, init); Object.assign(this, init); } },
+    MouseEvent: class extends Event { constructor(type, init = {}) { super(type, init); Object.assign(this, init); } },
+    navigator: { getGamepads: () => [] },
+    performance: { now: () => nowMs },
+    setTimeout: (fn, ms) => globalThis.setTimeout(fn, Math.min(ms, 5)),
+    clearTimeout: (id) => globalThis.clearTimeout(id),
+    requestAnimationFrame(cb) {
+      const id = nextRafId++;
+      rafQueue.set(id, cb);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      rafQueue.delete(id);
+    },
+    fetch: async () => new Response(jarBytes),
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() { return true; }
+  };
+  document.defaultView = frameWindow;
+  const target = document.createElement("div");
+
+  const mountConfig = {
+    sessionId: "unit-mount",
+    contentDigest: jarDigest,
+    source: {
+      kind: "J2ME_JAR_V1",
+      name: "game.jar",
+      sha256: jarDigest,
+      sizeBytes: jarBytes.length,
+      url: "https://content.example/game.jar"
+    },
+    adapter: {
+      adapterKind: "J2ME_MINIJVM_WEB",
+      adapterId: "j2me-minijvm-web",
+      runtimeBaseUrl: "https://runtime.example/j2me/",
+      storage: "HOST",
+      viewport
+    }
+  };
+
+  return {
+    config: mountConfig,
+    frameWindow,
+    target,
+    canvases,
+    sourceReads,
+    displayPaints,
+    setNow(ms) { nowMs = ms; },
+    setSourceTag(tag) { sourceTag = tag; },
+    flushRaf() {
+      const pending = [...rafQueue.entries()];
+      rafQueue.clear();
+      for (const [, cb] of pending) cb(nowMs);
+    },
+    pendingRafCount() { return rafQueue.size; }
+  };
+}
+
+test("HOST_STARTUP_EXECUTING with numeric MIDlet index resumes the startup execution timeout", async () => {
+  const fixture = await createMountFixture();
+  let printFn = null;
+  let startupInteractionResolve = null;
+  const startupInteractionSeen = new Promise((resolve) => { startupInteractionResolve = resolve; });
+  const runtime = createRuntime(fixture.config, {
+    frameWindow: fixture.frameWindow,
+    moduleFactory: async (options) => {
+      printFn = options.print;
+      options.onRuntimeInitialized();
+      return {
+        FS: { analyzePath: () => ({ exists: false }), writeFile() {}, streams: [] },
+        _j2me_get_frame_count: () => 0,
+        _j2me_request_pause() {},
+        _j2me_get_pause_state: () => 1,
+        callMain: () => {
+          options.print("[j2me-web] HOST_STARTUP_CHOICES 1=41,2=42");
+        }
+      };
+    }
+  });
+  runtime.subscribe((event) => {
+    if (event.type === "STARTUP_INTERACTION" && event.interaction) {
+      startupInteractionResolve(event.interaction);
+    }
+  });
+  const mounting = runtime.mount(fixture.target);
+  await startupInteractionSeen;
+  // User think time while awaiting a startup choice must not trigger timeout.
+  fixture.setNow(120000);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(runtime.getState(), "LOADING");
+
+  // Invalid HOST_STARTUP_EXECUTING payloads must NOT resume the execution deadline.
+  printFn("[j2me-web] HOST_STARTUP_EXECUTING 0");
+  printFn("[j2me-web] HOST_STARTUP_EXECUTING 1 extra");
+  fixture.setNow(200000);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(runtime.getState(), "LOADING");
+
+  // MIDletLoader.selectMidlet(int) emits "[j2me-web] HOST_STARTUP_EXECUTING <number>".
+  printFn("[j2me-web] HOST_STARTUP_EXECUTING 2");
+  // Advancing 61s after execution resumed must fail with J2ME_HOST_BRIDGE_UNAVAILABLE.
+  fixture.setNow(261000);
+  const outcome = await Promise.race([
+    mounting.then(() => "RESOLVED", (error) => error),
+    new Promise((resolve) => setTimeout(() => resolve("TIMED_OUT"), 250))
+  ]);
+  assert.ok(outcome instanceof Error, `expected J2ME_HOST_BRIDGE_UNAVAILABLE, got ${String(outcome)}`);
+  assert.match(outcome.message, /J2ME_HOST_BRIDGE_UNAVAILABLE/u);
+  await runtime.exit().catch(() => undefined);
+  await mounting.catch(() => undefined);
+});
+
+test("setScalingMode and setViewMode never read WebGL source off-tick when core frame count advanced", async () => {
+  const fixture = await createMountFixture();
+  let coreFrame = 1;
+  let pauseState = 0;
+  const runtime = createRuntime(fixture.config, {
+    frameWindow: fixture.frameWindow,
+    moduleFactory: async (options) => {
+      options.canvas.width = 960;
+      options.canvas.height = 540;
+      options.onRuntimeInitialized();
+      return {
+        FS: { analyzePath: () => ({ exists: false }), streams: [] },
+        _j2me_get_frame_count: () => coreFrame,
+        _j2me_request_pause: (value) => { pauseState = value; },
+        _j2me_get_pause_state: () => pauseState,
+        callMain: () => {
+          fixture.setSourceTag("frame-1-valid");
+          options.print("HOST_BRIDGE_READY");
+        }
+      };
+    }
+  });
+
+  try {
+    await runtime.mount(fixture.target);
+    fixture.flushRaf();
+    assert.deepEqual(fixture.sourceReads, ["frame-1-valid"]);
+
+    // Simulate core advancing to frame 2 and compositing clearing preserveDrawingBuffer:false.
+    coreFrame = 2;
+    fixture.setSourceTag("cleared-black-off-tick");
+    fixture.displayPaints.length = 0;
+
+    runtime.setScalingMode("SCALE2X");
+    runtime.setViewMode("EMULATOR");
+    runtime.setViewMode("LCD");
+    runtime.setScalingMode("SHARP_FIT");
+
+    // Off-tick mode switches must only re-present staging, never read the cleared WebGL source.
+    assert.deepEqual(fixture.sourceReads, ["frame-1-valid"]);
+    assert.ok(fixture.displayPaints.length >= 2);
+    const shotWhileRunning = await (await runtime.screenshot()).text();
+    assert.equal(shotWhileRunning, "frame-1-valid");
+
+    // On the next animation frame tick, mirror() captures the freshly rendered frame 2.
+    fixture.setSourceTag("frame-2-valid");
+    fixture.flushRaf();
+    assert.deepEqual(fixture.sourceReads, ["frame-1-valid", "frame-2-valid"]);
+    const shotAfterRaf = await (await runtime.screenshot()).text();
+    assert.equal(shotAfterRaf, "frame-2-valid");
+  } finally {
+    await runtime.exit().catch(() => undefined);
+  }
+});
+
+test("pause and screenshot immediately after mount wait for first presented frame instead of capturing blank staging", async () => {
+  const fixture = await createMountFixture();
+  let coreFrame = 0;
+  let pauseState = 0;
+  let mainLoopPaused = false;
+  const runtime = createRuntime(fixture.config, {
+    frameWindow: fixture.frameWindow,
+    moduleFactory: async (options) => {
+      options.canvas.width = 960;
+      options.canvas.height = 540;
+      options.onRuntimeInitialized();
+      return {
+        FS: { analyzePath: () => ({ exists: false }), streams: [] },
+        _j2me_get_frame_count: () => coreFrame,
+        pauseMainLoop: () => { mainLoopPaused = true; },
+        resumeMainLoop: () => { mainLoopPaused = false; },
+        _j2me_request_pause: (value) => { pauseState = value; },
+        _j2me_get_pause_state: () => pauseState,
+        callMain: () => {
+          options.print("HOST_BRIDGE_READY");
+        }
+      };
+    }
+  });
+
+  try {
+    await runtime.mount(fixture.target);
+    // Immediately pause before mirror()'s first rAF has captured a frame.
+    const pausing = runtime.pause();
+    // Yield microtasks so GameRuntimeController.enqueue enters adapter.pause().
+    await Promise.resolve();
+    await Promise.resolve();
+    // Core main loop must still be running until the initial frame is mirrored.
+    assert.equal(mainLoopPaused, false);
+    coreFrame = 1;
+    fixture.setSourceTag("first-real-frame");
+    fixture.flushRaf();
+    await pausing;
+    assert.equal(mainLoopPaused, true);
+
+    const shot = await (await runtime.screenshot()).text();
+    assert.equal(shot, "first-real-frame");
+  } finally {
+    await runtime.exit().catch(() => undefined);
+  }
+});
+
+test("screenshot fails closed when no core frame has ever been captured", async () => {
+  const fixture = await createMountFixture();
+  let pauseState = 0;
+  const runtime = createRuntime(fixture.config, {
+    frameWindow: fixture.frameWindow,
+    moduleFactory: async (options) => {
+      options.canvas.width = 960;
+      options.canvas.height = 540;
+      options.onRuntimeInitialized();
+      return {
+        FS: { analyzePath: () => ({ exists: false }), streams: [] },
+        _j2me_get_frame_count: () => 0,
+        _j2me_request_pause: (value) => { pauseState = value; },
+        _j2me_get_pause_state: () => pauseState,
+        callMain: () => {
+          options.print("HOST_BRIDGE_READY");
+        }
+      };
+    }
+  });
+
+  try {
+    await runtime.mount(fixture.target);
+    const shotPromise = runtime.screenshot();
+    for (let i = 0; i < 4; i += 1) {
+      await Promise.resolve();
+      fixture.flushRaf();
+    }
+    await assert.rejects(shotPromise, /PLAYER_SCREENSHOT_UNAVAILABLE/u);
+  } finally {
+    await runtime.exit().catch(() => undefined);
+  }
+});
+
+test("mirror captures frames rendered before HOST_BRIDGE_READY so staging is populated when mount resolves", async () => {
+  const fixture = await createMountFixture();
+  let coreFrame = 0;
+  let pauseState = 0;
+  let emitReady = null;
+  const runtime = createRuntime(fixture.config, {
+    frameWindow: fixture.frameWindow,
+    moduleFactory: async (options) => {
+      options.canvas.width = 960;
+      options.canvas.height = 540;
+      options.onRuntimeInitialized();
+      return {
+        FS: { analyzePath: () => ({ exists: false }), streams: [] },
+        _j2me_get_frame_count: () => coreFrame,
+        _j2me_request_pause: (value) => { pauseState = value; },
+        _j2me_get_pause_state: () => pauseState,
+        callMain: () => {
+          emitReady = () => options.print("HOST_BRIDGE_READY");
+        }
+      };
+    }
+  });
+
+  try {
+    const mounting = runtime.mount(fixture.target);
+    while (!emitReady) await new Promise((resolve) => setTimeout(resolve, 2));
+    // Core draws frame 1 on-tick during startup, then WebGL2 clears to black before HOST_BRIDGE_READY.
+    coreFrame = 1;
+    fixture.setSourceTag("startup-frame-1");
+    fixture.flushRaf();
+    fixture.setSourceTag("cleared-black-after-composite");
+    emitReady();
+    await mounting;
+
+    // Immediate pause + screenshot without another core repaint must retain startup-frame-1.
+    await runtime.pause();
+    const shot = await (await runtime.screenshot()).text();
+    assert.equal(shot, "startup-frame-1");
+  } finally {
+    await runtime.exit().catch(() => undefined);
+  }
+});
