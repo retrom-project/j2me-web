@@ -162,7 +162,7 @@ static int append_frame(OutputBuffer *output, ResamplerState *state,
         }
         resampler_state_free(state);
         int channels = output->channels > 0 ? output->channels : (in_layout.nb_channels > 1 ? 2 : 1);
-        int out_rate = output->sample_rate > 0 ? output->sample_rate : in_rate;
+        int out_rate = output->sample_rate > 0 ? output->sample_rate : (in_rate < 8000 ? 8000 : in_rate);
         AVChannelLayout output_layout;
         av_channel_layout_default(&output_layout, channels);
         if (swr_alloc_set_opts2(&state->swr, &output_layout, AV_SAMPLE_FMT_S16, out_rate,

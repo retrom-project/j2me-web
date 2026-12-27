@@ -10,6 +10,75 @@ const chromePath = process.env.CHROME_PATH || "/usr/bin/google-chrome";
 const amr = "IyFBTVIKPDL2e9KyYCIghkp/FARlMoAANLpnJbf8AAVdft/jpjA8IPyHNhk3EOAbjUribfll+IIbWk9ktmRxEy6Snk8lADw+WzDWsyQdQBuTeraWECXEn+Kp7BiQm/9gGlc1oSeQPAhsWj3WgkdAH966YTnnudNqsFerncEv/SildDam38A8JjNnt81qvqAe39p75IcEPYXVSl7kKMwnQTgGPCpSMDwJeXo/5+KNIB8oWuRx5RXwaMa86kWQomjHDrZLdc6gPCY9opXNe6NhKH0KFlvhR8vKf8xhabaCoNcPwzmyYbA8CXo0R6PlVGCX8Opi1bVRxAEFNVFphi+qq6+Sa1Q7cDwbeDo3R2AzoQ+terNlftXaJcuhm5Bm9pebFx+V0QMwPAgSOE+HClXgW36Ld02VdmLB9uoLAVSZPRm2sNEC5tA84XmoRx42DSA+oshK6MzX7asIqfpKk0oTjx+GXlDMgDwLe69Hb1TEwMI06jhXvPU2pCwFMEER0DS1fp8wL6fgPOATqEeigJrBLad6FqH8wPp0g6oYpEU2yFShYqF6TLA=";
 // Deterministic 250 ms, 880 Hz AAC-LC/ADTS sample generated with FFmpeg 7.1.1.
 const aac = "//FcQCLf/N4CAExhdmM2MS4xOS4xMDEAAkCvUNkUSxQlJ6If1H19vNdY38+2uKXUkxKhJIkiQ+A2radq2natpZ2dnZ/N5GfHDHCOjZ6NbRslGz07WsjVrbqfmrbr/5vInuFHVa5u1xsW24Ou2uuqZ02dNaitTZ02czGZKJKJKJKJKJKJKJKJKJKJKJKJKBgYGBgYGRIgY2bNyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy8D/8VxAIN/8AQCe2ot1tsxSwuzFLgTpuJ1qf2/1/39pd8ae+r1xr+3/x/j+ScaviSeP9f+3+n7xOtTWrx/4/8f7+1zXHGpYNp8E/Xy09rYM7Ozs5uzs7O3rv4qqeK766nJxiMeRyw95DvYIsU8Q5A60qsLoJkieOAfGJ6IogwRRREwcYoiYOMQIBIHy+WWIieCMGqqEAIKoAKVsIVAcxfQ+tfgdndcpalK5fi4BwV7u+ksoN80pGcTfeSWUF8z30oeZ9DUGee+n0ooee+n0oo8wxv6O0GM895/Tc9RQbnS89z8/0TRQ2aZw/kdPGNbkCDTxgpvp/nPlgYePTTLmmPYTTYTQQO/A//FcQBa//AEe95FwIraEVsWzrut19V/f8/2+v8fWtal6lyWuSOuXKuKlBaCgqrAr9aatGgrIVNVWVttsEjOKjBse/vCPj4bGf3IZPgD39yGT4bHv7kMnwYe/uBk+AM/uAGwPf3A+Pgw7fQD4zAWEBTkQPTRtw8TBIx4R3sr4UsvicSbdZ2x9ouox8TrBWgyfSU60Sy7pIzmtuOapAOSxWtErgOstyqt9wiXFA9W4kgoESxVFwP/xXEAZ3/wBODeAJMsjCKCj0Kh0RB0Ki0L/+G+Oa8+vO83qf/1v3/+ZzdjXjzvSoXWNa6FXQCJLSPUpBZcqIjp46rOF/VTm4EHZFrCoYAAAzSUSTSURRKiLKIkKiAJhPoGYAgjZkMQuAFLMYsg0xPOHAZic54cNDaUlbMAJfRgBJuTeU9cq3qV6u+71kuirYqYvckyC1KVELmw3hE5bnFFprj+MFR80Sx/+fyUjI3IaswvRGtVnOS0kyJxnUZ3iYRN32zVE11aJbjHnG8OA//FcQBOf/AEYV5F2pCCrQiHRCHTpx3lRmufaK//b+f8tyqq13JdpbqyVuQZbSjKJA5Rnj8cAGFRh4e3YAf8AAKRtcZ4nmPMdNtuRPhCACECpINhEI8whTtpHJJgc31mPNcXW+J0p5x+c/IeubMmA4jY2uDutrT0v5D/gADh4e24AAMM/+D5/0Kj7itwPkbeZUOIqEFRPme0TAAFe//FcQCI//AECn7KLMuxNlmWGabSfWWpdP9f+3/XXnjWtXq9Zz/6f9P++uta41NXp2f8fn/p+v1o1Nca1r8/9t/zUs4u9a4GdcTitpfrydbOi3odAUUloHiLDUPUUc+ujne+lFFHO9rooNzvfSiij6c730bZQsc6TfTW7QYc7aWfTWZdFCQlK2bm9xl0UOgWAJL5k7dqIP3HKwCsLm9NtFoW1dS2n2tHP8o5/lHP8lCef5QqE8/y+QE8/y+Q9u+/8/56Rvu/n/P+Yb16efB594YL1vXTB/k/IJFPwtAfEEYeHrgADDh4euAAMKHh7dgAAOPD1u9K5BA9eD414YYPof+Mwz+8I+PgJ94Rk+DJ99AAH//FcQAGf/AEYgbRw";
+// Deterministic 250 ms, 8 kHz mono 4-bit IMA ADPCM (format tag 0x0011) WAV sample.
+function buildImaAdpcmWavBase64() {
+  const sampleRate = 8000;
+  const blockAlign = 256;
+  const samplesPerBlock = (blockAlign - 4) * 2 + 1;
+  const numBlocks = 4;
+  const stepTable = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+  ];
+  const indexAdjust = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+  const dataSize = numBlocks * blockAlign;
+  const totalBytes = 60 + dataSize;
+  const buf = new ArrayBuffer(totalBytes);
+  const view = new DataView(buf);
+  const out = new Uint8Array(buf);
+  const ascii = (off, str) => { for (let i = 0; i < str.length; i += 1) out[off + i] = str.charCodeAt(i); };
+  ascii(0, "RIFF");
+  view.setUint32(4, totalBytes - 8, true);
+  ascii(8, "WAVEfmt ");
+  view.setUint32(16, 20, true);
+  view.setUint16(20, 0x0011, true); // WAVE_FORMAT_IMA_ADPCM
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, Math.floor((sampleRate * blockAlign) / samplesPerBlock), true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, 4, true);
+  view.setUint16(36, 2, true);
+  view.setUint16(38, samplesPerBlock, true);
+  ascii(40, "fact");
+  view.setUint32(44, 4, true);
+  view.setUint32(48, numBlocks * samplesPerBlock, true);
+  ascii(52, "data");
+  view.setUint32(56, dataSize, true);
+
+  let sampleIdx = 0;
+  const nextPcm = () => Math.round(Math.sin((2 * Math.PI * 440 * sampleIdx++) / sampleRate) * 16000);
+  let stepIndex = 0;
+  for (let b = 0; b < numBlocks; b += 1) {
+    const base = 60 + b * blockAlign;
+    let predictor = nextPcm();
+    view.setInt16(base, predictor, true);
+    out[base + 2] = stepIndex;
+    out[base + 3] = 0;
+    for (let i = 4; i < blockAlign; i += 1) {
+      let byteVal = 0;
+      for (let shift = 0; shift <= 4; shift += 4) {
+        const pcm = nextPcm();
+        const step = stepTable[stepIndex];
+        let diff = pcm - predictor;
+        let nibble = 0;
+        if (diff < 0) { nibble = 8; diff = -diff; }
+        let delta = step >> 3;
+        if (diff >= step) { nibble |= 4; diff -= step; delta += step; }
+        if (diff >= (step >> 1)) { nibble |= 2; diff -= step >> 1; delta += step >> 1; }
+        if (diff >= (step >> 2)) { nibble |= 1; delta += step >> 2; }
+        predictor = Math.max(-32768, Math.min(32767, predictor + ((nibble & 8) ? -delta : delta)));
+        stepIndex = Math.max(0, Math.min(88, stepIndex + indexAdjust[nibble]));
+        byteVal |= (nibble & 0x0f) << shift;
+      }
+      out[base + i] = byteVal;
+    }
+  }
+  return Buffer.from(out).toString("base64");
+}
+const imaAdpcmWav = buildImaAdpcmWavBase64();
 const mp3 = execFileSync("unzip", [
   "-p", fileURLToPath(new URL("../fixture/J2ME/恋爱物语－我的机器女友.jar", import.meta.url)),
   "sound/n_good.mp3"
@@ -50,9 +119,9 @@ try {
     transcoder.close();
     await context.close();
     return { decoded, stats };
-  }, { aac, amr, mp3 });
+  }, { aac, amr, mp3, imaAdpcmWav });
 
-  assert.deepEqual(results.stats, { failures: 0, requests: 3, successes: 3 });
+  assert.deepEqual(results.stats, { failures: 0, requests: 4, successes: 4 });
   for (const result of results.decoded) {
     assert.equal(result.signature, "RIFF", `${result.format} output must be PCM WAV`);
     assert.ok(result.duration >= 0.1, `${result.format} must contain decoded audio`);

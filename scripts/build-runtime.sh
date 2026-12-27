@@ -333,7 +333,7 @@ emconfigure ./configure \
   --enable-avcodec --enable-avformat --enable-avutil --enable-swresample \
   --enable-demuxer=aac,amr,mp3,mov,wav \
   --enable-parser=aac,aac_latm,amr,mpegaudio \
-  --enable-decoder=aac,aac_fixed,aac_latm,amrnb,amrwb,mp3,mp3float \
+  --enable-decoder=aac,aac_fixed,aac_latm,amrnb,amrwb,mp3,mp3float,adpcm_ima_wav,adpcm_ms,adpcm_yamaha,pcm_u8,pcm_s8,pcm_s16le,pcm_s16be,pcm_alaw,pcm_mulaw \
   --enable-small --extra-cflags=-O3
 emmake make -j"$(nproc)"
 emmake make install
